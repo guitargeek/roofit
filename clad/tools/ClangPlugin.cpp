@@ -679,63 +679,9 @@ void InitTimers();
         Source->add(D, DeclarationOnly);
     }
 
-    class AttachedLoopStmtFinder
-        : public RecursiveASTVisitor<AttachedLoopStmtFinder> {
-      SourceLocation m_PragmaLoc;
-      SourceManager& m_SM;
-      Stmt* m_AttachedStmt = nullptr;
-      SourceLocation m_AttachedLoopLoc;
-
-    public:
-      AttachedLoopStmtFinder(SourceLocation pragmaLoc, SourceManager& SM)
-          : m_PragmaLoc(pragmaLoc), m_SM(SM) {}
-
-      bool VisitStmt(Stmt* S) {
-        SourceLocation beginLoc = S->getBeginLoc();
-        if (!beginLoc.isValid() ||
-            !m_SM.isBeforeInTranslationUnit(m_PragmaLoc, beginLoc))
-          return true;
-
-        if (!m_AttachedStmt || m_SM.isBeforeInTranslationUnit(
-                                   beginLoc, m_AttachedStmt->getBeginLoc())) {
-          m_AttachedStmt = S;
-          m_AttachedLoopLoc = {};
-          if (isa<ForStmt>(S) || isa<WhileStmt>(S) || isa<DoStmt>(S))
-            m_AttachedLoopLoc = beginLoc;
-        }
-        return true;
-      }
-
-      [[nodiscard]] SourceLocation getAttachedLoopLoc() const {
-        return m_AttachedLoopLoc;
-      }
-    };
-
-    static SourceLocation getAttachedLoopLoc(const FunctionDecl* FD,
-                                             SourceLocation pragmaLoc,
-                                             SourceManager& SM) {
-      Stmt* body = FD->getBody();
-      AttachedLoopStmtFinder finder(pragmaLoc, SM);
-      finder.TraverseStmt(body);
-      return finder.getAttachedLoopLoc();
-    }
-
-    static void addCladLoopCheckpoints(ASTContext& C, DiffRequest& request) {
-      SourceRange range = request->getSourceRange();
-      assert(range.isValid());
-      SourceLocation begin = range.getBegin();
-      SourceLocation end = range.getEnd();
-      clang::SourceManager& SM = C.getSourceManager();
-
-      // The set is ordered by raw offset, which is not the order of the
-      // translation unit once headers are involved: the main file is entered
-      // first, so a pragma in a header it includes has a larger offset than a
-      // function in the main file that follows the include, and would be taken
-      // for a pragma inside that function. Compare in translation unit order.
-      for (SourceLocation loc : CladLoopCheckpoints)
-        if (SM.isPointWithin(loc, begin, end))
-          request.m_CladLoopCheckpoints.emplace(
-              loc, getAttachedLoopLoc(request.Function, loc, SM));
+    static void addCladLoopCheckpoints(DiffRequest& request) {
+      assert(request->getSourceRange().isValid());
+      request.addLoopCheckpoints(CladLoopCheckpoints);
     }
 
     static void
@@ -817,7 +763,7 @@ void InitTimers();
       }
 
       // Propagate relevant pragmas to diffrequests
-      addCladLoopCheckpoints(C, request);
+      addCladLoopCheckpoints(request);
 
       FunctionDecl* DerivativeDecl = nullptr;
       bool alreadyDerived = false;
@@ -1016,8 +962,8 @@ void InitTimers();
 
     DiffScheduler& CladPlugin::getScheduler() {
       if (!m_Scheduler)
-        m_Scheduler = std::make_unique<DiffScheduler>(m_CI.getSema(), m_DO,
-                                                      CladEnabledRange);
+        m_Scheduler = std::make_unique<DiffScheduler>(
+            m_CI.getSema(), m_DO, CladEnabledRange, CladLoopCheckpoints);
       return *m_Scheduler;
     }
 

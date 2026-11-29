@@ -154,26 +154,6 @@ namespace utils {
     clang::Stmt* clonedStmt = Visit(const_cast<StmtTy*>(S));
     return static_cast<StmtTy*>(clonedStmt);
   }
-
-  class ReferencesUpdater :
-    public clang::RecursiveASTVisitor<ReferencesUpdater> {
-  private:
-    clang::Sema& m_Sema; // We don't own.
-    clang::Scope* m_CurScope; // We don't own.
-    const clang::FunctionDecl* m_Function; // We don't own.
-    const std::unordered_map<const clang::VarDecl*, clang::VarDecl*>&
-        m_DeclReplacements; // We don't own.
-  public:
-    ReferencesUpdater(
-        clang::Sema& SemaRef, clang::Scope* S, const clang::FunctionDecl* FD,
-        const std::unordered_map<const clang::VarDecl*, clang::VarDecl*>&
-            DeclReplacements);
-    bool VisitDeclRefExpr(clang::DeclRefExpr* DRE);
-    bool VisitStmt(clang::Stmt* S);
-    /// Used to update the size expression of QT
-    /// if QT is VariableArrayType.
-    void updateType(clang::QualType QT);
-  };
 } // namespace utils
 } // namespace clad
 
