@@ -5,7 +5,7 @@
 ### ROOT 6.42.00 - Ubuntu 26.04
 
 The resulting binary was uploaded here:
-<https://rembserj.web.cern.ch/rembserj/data/binaries/root_v6.32.04.ubuntu24.04.no-roofit.tar.gz>
+<https://rembserj.web.cern.ch/rembserj/data/binaries/root_v6.42.00.ubuntu26.04.no-roofit.RelWithDebInfo.tar.gz>
 
 Reproduce them for example in the build-ready docker container:
 ```bash
