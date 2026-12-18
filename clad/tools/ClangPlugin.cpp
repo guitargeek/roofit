@@ -86,6 +86,11 @@
 
 using namespace clang;
 
+// Expands at global scope: the explicit instantiation it makes must be in a
+// namespace that encloses clad.
+CLAD_ALLOW_ACCESS(MultiplexConsumer, Consumers,
+                  std::vector<std::unique_ptr<ASTConsumer>>);
+
 namespace clad {
 void InitTimers();
 
@@ -201,9 +206,6 @@ void InitTimers();
   }
 
     CladPlugin::~CladPlugin() {}
-
-    CLAD_ALLOW_ACCESS(MultiplexConsumer, Consumers,
-                      std::vector<std::unique_ptr<ASTConsumer>>);
 
     void CladPlugin::Initialize(clang::ASTContext& C) {
       // We know we have a multiplexer. We commit a sin here by stealing it and
@@ -629,11 +631,14 @@ void InitTimers();
           break;
         case WrittenExtent::Kind::Range:
           llvm::outs() << "[0, ";
-          if (W.BoundIsParam)
+          if (W.BoundIsParam) {
             llvm::outs()
                 << FD->getParamDecl(W.BoundParamIdx)->getNameAsString();
-          else
+            if (W.BoundDivisor != 1)
+              llvm::outs() << " / " << W.BoundDivisor;
+          } else {
             llvm::outs() << W.BoundConst;
+          }
           llvm::outs() << ")";
           break;
         case WrittenExtent::Kind::Unknown:
@@ -655,9 +660,10 @@ void InitTimers();
       }
     }
 
-    static void printDerivative(clang::Decl* D, bool DeclarationOnly,
-                                const Options& DO,
-                                GeneratedSourceFile* Source) {
+    static void printDerivative(clang::Sema& S, clang::Decl* D,
+                                bool DeclarationOnly, const Options& DO,
+                                GeneratedSourceFile* Source,
+                                const clang::FunctionDecl* Primal = nullptr) {
       clang::LangOptions LangOpts;
       LangOpts.CPlusPlus = true;
       clang::PrintingPolicy Policy(LangOpts);
@@ -676,7 +682,7 @@ void InitTimers();
 
       // if enabled, gather the derivatives for the source file.
       if ((DO.GenerateSourceFile || DO.GeneratedSourceFile) && Source)
-        Source->add(D, DeclarationOnly);
+        Source->add(S, D, DeclarationOnly, Primal);
     }
 
     static void addCladLoopCheckpoints(DiffRequest& request) {
@@ -709,7 +715,7 @@ void InitTimers();
       Sema& S = m_CI.getSema();
       if (!m_DerivativeBuilder) {
         m_DerivativeBuilder =
-            std::make_unique<DerivativeBuilder>(S, *this, getScheduler());
+            std::make_unique<DerivativeBuilder>(S, getScheduler());
         // Before the first chunk is made: a chunk keeps the name it was made
         // with, and that name is what the line table records.
         if (m_DO.GeneratedSourceDir && !m_DO.GeneratedSourceDir->empty())
@@ -728,7 +734,7 @@ void InitTimers();
         auto* VDDiff = cast_or_null<VarDecl>(deriveResult.derivative);
         ProcessTopLevelDecl(VDDiff);
         // Dump the declaration if requested.
-        printDerivative(VDDiff, request.DeclarationOnly, m_DO,
+        printDerivative(S, VDDiff, request.DeclarationOnly, m_DO,
                         &m_GeneratedSource);
         return nullptr;
       }
@@ -822,9 +828,10 @@ void InitTimers();
           }
           m_Generated.push_back(G);
           // A custom derivative is the user's, already in their source.
-          printDerivative(DerivativeDecl, request.DeclarationOnly, m_DO,
+          printDerivative(S, DerivativeDecl, request.DeclarationOnly, m_DO,
                           request.CustomDerivative ? nullptr
-                                                   : &m_GeneratedSource);
+                                                   : &m_GeneratedSource,
+                          request.Function);
 
           S.MarkFunctionReferenced(SourceLocation(), DerivativeDecl);
           // We ideally should not call `HandleTopLevelDecl` for declarations

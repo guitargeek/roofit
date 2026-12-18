@@ -52,6 +52,7 @@
 #include "clang/Sema/SemaDiagnostic.h"
 #include "clang/Sema/TemplateDeduction.h"
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -470,15 +471,19 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     // The call is differentiated with the lambda's body, which belongs to the
     // function that makes it, as the body of a loop does: plan the body under
     // that function's request. The callee needs no derivative, and the other
-    // arguments hold no floating-point value. Only TBR looks into the body,
-    // which it takes for that of a loop as long as the body has no control
-    // flow of its own; the function does without the other analyses.
+    // arguments hold no floating-point value. TBR looks into the body, which
+    // it takes for that of a loop as long as the body has no control flow of
+    // its own. The loop analysis sees what the body writes, as it sees what
+    // any statement in a loop writes, and so stays as it was. The function
+    // does without the other analyses.
     bool TBR = m_ParentReq->EnableTBRAnalysis;
+    bool Loop = m_ParentReq->EnableLoopAnalysis;
 #define CLAD_ANALYSIS(Id, Name, Legacy, Default, FirstBit, Desc)             \
     m_ParentReq->Enable##Id##Analysis = false;
 #include "clad/Differentiator/Analyses.def"
     const Stmt* Body = LE->getCallOperator()->getBody();
     m_ParentReq->EnableTBRAnalysis = TBR && !utils::HasControlFlow(Body);
+    m_ParentReq->EnableLoopAnalysis = Loop;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     auto* Lambda = const_cast<LambdaExpr*>(LE);
     return RecursiveASTVisitor<DiffCollector>::TraverseLambdaExpr(Lambda);
@@ -1443,8 +1448,7 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     if (isLambdaCallOperator(Function))
       return true;
 
-    if (!m_TbrRunInfo.HasAnalysisRun && !isLambdaCallOperator(Function) &&
-        Function->isDefined() && m_AnalysisDC) {
+    if (!m_TbrRunInfo.HasAnalysisRun && Function->isDefined() && m_AnalysisDC) {
       TimedAnalysisRegion R("TBR " + BaseFunctionName);
       TBRAnalyzer analyzer(m_AnalysisDC, getToBeRecorded(),
                            &getModifiedParams(), &getUsedParams());
@@ -2007,18 +2011,32 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
   static bool hasNoAdjoint(const Expr* E, const DiffRequest& Caller,
                            bool GlobalsHaveAdjoints, unsigned Depth = 0) {
     E = E->IgnoreParenImpCasts();
+    // clad writes a null tangent as nullptr of the pointer's type.
+    auto isNull = [&Caller](const Expr* P) {
+      P = P->IgnoreParenImpCasts();
+      return isa<CXXNullPtrLiteralExpr>(P) ||
+             P->isNullPointerConstant(Caller->getASTContext(),
+                                      Expr::NPC_ValueDependentIsNotNull);
+    };
     // A local that starts null has no adjoint; a null argument is passed on
-    // as its own adjoint. clad writes a null tangent as nullptr of the
-    // pointer's type.
-    if (Depth && (isa<CXXNullPtrLiteralExpr>(E) ||
-                  E->isNullPointerConstant(Caller->getASTContext(),
-                                           Expr::NPC_ValueDependentIsNotNull)))
+    // as its own adjoint.
+    if (Depth && isNull(E))
       return true;
-    if (const auto* CO = dyn_cast<ConditionalOperator>(E))
-      return hasNoAdjoint(CO->getTrueExpr(), Caller, GlobalsHaveAdjoints,
-                          Depth) &&
-             hasNoAdjoint(CO->getFalseExpr(), Caller, GlobalsHaveAdjoints,
-                          Depth);
+    if (const auto* CO = dyn_cast<ConditionalOperator>(E)) {
+      const Expr* True = CO->getTrueExpr();
+      const Expr* False = CO->getFalseExpr();
+      // Reverse mode builds the adjoint of a conditional from those of its
+      // arms, and none unless both have one. A null arm is its own, so the
+      // conditional then has one only if its other arm has: a pushforward's
+      // `(_d_x ? _d_x + 1 : nullptr)` has none where `_d_x` has none, also
+      // when it is passed as an argument.
+      if (isNull(False))
+        return hasNoAdjoint(True, Caller, GlobalsHaveAdjoints, Depth);
+      if (isNull(True))
+        return hasNoAdjoint(False, Caller, GlobalsHaveAdjoints, Depth);
+      return hasNoAdjoint(True, Caller, GlobalsHaveAdjoints, Depth) &&
+             hasNoAdjoint(False, Caller, GlobalsHaveAdjoints, Depth);
+    }
     const ValueDecl* D = pointedToDecl(E);
     if (isa_and_nonnull<FunctionDecl>(D))
       return true;
@@ -2328,12 +2346,15 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     std::function<void(const Stmt*)> walk = [&](const Stmt* S) {
       if (!S)
         return;
-      const auto* OCE = dyn_cast<CXXOperatorCallExpr>(S);
-      const auto* MD =
-          OCE && OCE->getOperator() == OO_Subscript
-              ? dyn_cast_or_null<CXXMethodDecl>(OCE->getDirectCallee())
-              : nullptr;
-      if (MD) {
+      const auto* CE = dyn_cast<CallExpr>(S);
+      llvm::ArrayRef<const Expr*> Args;
+      const auto* MD = CE && utils::splitMethodCall(CE, Args)
+                           ? cast<CXXMethodDecl>(CE->getDirectCallee())
+                           : nullptr;
+      const auto* OCE = dyn_cast_or_null<CXXOperatorCallExpr>(CE);
+      bool Subscript = OCE && OCE->getOperator() == OO_Subscript;
+      bool Pure = MD && utils::isPureElementAccessor(MD);
+      if (Subscript || Pure) {
         auto Known = m_ElidedAccessors.find(MD);
         if (Known == m_ElidedAccessors.end()) {
           DiffRequest Forw;
@@ -2341,13 +2362,25 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
           Forw.BaseFunctionName = utils::ComputeEffectiveFnName(MD);
           Forw.Mode = DiffMode::reverse_mode_forward_pass;
           // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-          Forw.CallContext = const_cast<CXXOperatorCallExpr*>(OCE);
-          bool Elided = LookupCustomDerivativeDecl(Forw) &&
-                        isElidableReverseForw(Forw.CustomDerivative);
+          Forw.CallContext = const_cast<CallExpr*>(CE);
+          DiffRequest Pullback = Forw;
+          Pullback.Mode = DiffMode::pullback;
+          // A derivative the user wrote decides. Without one, a pure element
+          // accessor needs no reverse_forw either: called on the adjoint
+          // object, it gives the adjoint of the element.
+          bool OwnForw = false;
+          bool OwnPullback = false;
+          bool Elided = false;
+          if (LookupCustomDerivativeDecl(Forw, &OwnForw))
+            Elided = isElidableReverseForw(Forw.CustomDerivative);
+          else if (Pure)
+            Elided = !OwnForw &&
+                     !LookupCustomDerivativeDecl(Pullback, &OwnPullback) &&
+                     !OwnPullback;
           Known = m_ElidedAccessors.insert({MD, Elided}).first;
         }
         if (Known->second)
-          request.ElementAccesses.insert(OCE);
+          request.ElementAccesses.insert(CE);
       }
       const auto* MCE = dyn_cast<CXXMemberCallExpr>(S);
       const CXXRecordDecl* RD = MCE ? MCE->getRecordDecl() : nullptr;
@@ -2565,7 +2598,9 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     DiffRequest request;
 
     FunctionDecl* FD = E->getDirectCallee();
-    if (!FD || utils::isNoOpDestructorCall(E))
+    // Taking an address needs no derivative of its own: it is differentiated
+    // as `&` is.
+    if (!FD || utils::isNoOpDestructorCall(E) || utils::isAddressOfCall(E))
       return true;
 
     bool nonDiff = false;
@@ -2595,7 +2630,6 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
       if (!findTargetFunction(request, E, m_Sema))
         return true;
 
-      request.VerboseDiags = true;
       // The root of the differentiation request graph should update the
       // CladFunction object with the generated call.
       request.CallUpdateRequired = true;
@@ -2684,13 +2718,20 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
         return true;
 
       // A byte copy of floating-point data is differentiated as the
-      // element-wise copy it stands for.
-      if (CallExpr* typed = utils::BuildTypedByteCopy(m_Sema, E))
-        return VisitCallExpr(typed);
+      // element-wise copy it stands for. The body holds the byte copy, so what
+      // is learnt of that copy is recorded of it as well.
+      if (CallExpr* typed = utils::BuildTypedByteCopy(m_Sema, E)) {
+        bool Continue = VisitCallExpr(typed);
+        if (m_ParentReq)
+          for (std::set<const Expr*>* Calls :
+               {&m_ParentReq->ReplayableCalls, &m_ParentReq->OutputOnlyCalls})
+            if (Calls->count(typed))
+              Calls->insert(E);
+        return Continue;
+      }
       if (diagnoseByteCopy(E))
         return true;
 
-      request.VerboseDiags = false;
       request.inheritAnalysesFrom(*m_TopMostReq);
       request.EmitPortingHints = m_TopMostReq->EmitPortingHints;
       request.EnableErrorEstimation = m_TopMostReq->EnableErrorEstimation;
@@ -2702,18 +2743,13 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
         // pushforward, even one a gradient uses, needs one planned for it.
         if (isLambdaCallOperator(MD) &&
             m_TopMostReq->Mode == DiffMode::reverse &&
-            m_ParentReq->Mode != DiffMode::pushforward) {
-          request.EnableVariedAnalysis = false;
+            m_ParentReq->Mode != DiffMode::pushforward)
           return true;
-        }
         // Captured lambda pushforward is built directly
         if (isLambdaCallOperator(MD) && !MD->getParent()->field_empty() &&
             (m_TopMostReq->Mode == DiffMode::forward ||
              m_TopMostReq->Mode == DiffMode::vector_forward_mode))
           return true;
-        const CXXRecordDecl* CD = MD->getParent();
-        if (clad::utils::hasNonDifferentiableAttribute(CD))
-          nonDiff = true;
       }
 
       QualType returnType = FD->getReturnType();
@@ -2753,7 +2789,6 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
         return true;
 
       request.Function = FD;
-      request.CallContext = E;
       // A pushforward has no way to hand an adjoint to a global.
       bool canUsePushforwardInRevMode =
           m_TopMostReq->Mode == DiffMode::reverse &&
@@ -2860,8 +2895,7 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
       }
 
       // Warn if we find pullbacks.
-      if (canUsePushforwardInRevMode &&
-          m_TopMostReq->Mode == DiffMode::reverse) {
+      if (canUsePushforwardInRevMode) {
         DiffRequest R = request;
         R.BaseFunctionName = utils::ComputeEffectiveFnName(R.Function);
         R.Mode = DiffMode::pullback;
@@ -2931,15 +2965,14 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     // Functions with side-effects require TBR.
     bool isNonConstMethod = false;
     if (const auto* MD = dyn_cast<CXXMethodDecl>(FD))
-      isNonConstMethod = MD && MD->isInstance() && !MD->isConst();
+      isNonConstMethod = MD->isInstance() && !MD->isConst();
     else if (const auto* OCE = dyn_cast<CXXOperatorCallExpr>(E))
       isNonConstMethod =
           utils::isNonConstReferenceType(OCE->getArg(0)->getType());
     bool requestTBR =
         request.EnableTBRAnalysis &&
         (request.Mode == DiffMode::pullback || isNonConstMethod) &&
-        utils::hasMemoryTypeParams(request.Function) && request->isDefined() &&
-        E->getDirectCallee();
+        utils::hasMemoryTypeParams(request.Function) && request->isDefined();
     bool shouldUseRestoreTracker =
         utils::shouldUseRestoreTracker(request.Function);
     // Literal-only calls like log(2) are non-differentiable, so their
@@ -3146,6 +3179,12 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
           forwPassRequest.PullbackStateParam.isNull() &&
           !utils::allocatesIntoRecordParam(request.Function))
         Saved.get()->ReplayableCalls.insert(E);
+      // The liveness analysis of the pullback leaves out its stores into its
+      // pointer parameters.
+      if (!nonDiff && Saved.get() && !hasCustomPullback &&
+          request.EnableLivenessAnalysis &&
+          touchesOnlyOutputs(request.Function))
+        Saved.get()->OutputOnlyCalls.insert(E);
       // A custom pullback without a custom reverse_forw does not restore the
       // memory the call wrote.
       if (!nonDiff && Saved.get() && hasCustomPullback && !hasCustomReverseForw)
@@ -3581,7 +3620,6 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     DiffRequest request;
     request.Function = CD;
     request.Mode = DiffMode::pullback;
-    request.VerboseDiags = false;
     request.inheritAnalysesFrom(*m_TopMostReq);
     request.EmitPortingHints = m_TopMostReq->EmitPortingHints;
 
@@ -3591,9 +3629,8 @@ static QualType GetDerivedFunctionType(const CallExpr* CE) {
     request.BaseFunctionName = "constructor";
     request.CallContext = E;
 
-    if (m_ParentReq)
-      for (const auto& decl : m_ParentReq->getVariedDecls())
-        request.addVariedDecl(decl);
+    for (const auto& decl : m_ParentReq->getVariedDecls())
+      request.addVariedDecl(decl);
 
     llvm::SaveAndRestore<DiffRequest*> Saved(m_ParentReq, &request);
     if (request.Function->getDefinition())

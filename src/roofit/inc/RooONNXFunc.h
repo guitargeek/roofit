@@ -34,11 +34,11 @@ public:
    RooArgList const &inputTensorList(int iTensor) const { return *(_inputTensors[iTensor]); }
 
    std::string funcName() const { return _funcName; }
-   std::string outerWrapperName() const { return "TMVA_SOFIE_" + funcName() + "::roo_outer_wrapper"; }
+   std::string outerWrapperName() const;
    /// The code that the codegen backend needs to compile a function that uses
    /// this object outside of the interpreter: the model, the wrappers, and the
-   /// request for their derivatives. See CodegenContext::addSupportCode().
-   std::string const &codegenSupportCode() const { return _codegenSupportCode; }
+   /// requests for their derivatives. See CodegenContext::addSupportCode().
+   std::string const &codegenSupportCode() const;
 
 protected:
    double evaluate() const override;
@@ -46,6 +46,9 @@ protected:
 private:
    /// Build transient runtime backend on first use.
    void initialize();
+
+   /// Declare the code that RooFit codegen calls, and its Clad derivatives.
+   void declareCodegenFunctions() const;
 
    /// Gather current RooFit inputs into a contiguous feature buffer.
    void fillInputBuffer() const;
@@ -57,7 +60,6 @@ private:
    std::shared_ptr<RuntimeCache> _runtime;                   ///<! Transient runtime information.
    mutable std::vector<float> _inputBuffer;                  ///<!
    std::string _funcName;                                    ///<!
-   std::string _codegenSupportCode;                          ///<!
 
    ClassDefOverride(RooONNXFunc, 1)
 };

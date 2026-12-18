@@ -18,6 +18,7 @@
 #include "clang/Sema/Ownership.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <cassert>
@@ -347,14 +348,6 @@ clang::Sema::SemaDiagnosticBuilder diag(
         bool ADL = false,
         const clang::TemplateArgumentListInfo* TemplateArgs = nullptr);
 
-    /// Builds and returns the init expression to initialise `clad::array` and
-    /// `clad::array_ref` from a constant array.
-    ///
-    /// More concretely, it builds the following init list expression:
-    /// `{arr, arrSize}`
-    clang::Expr* BuildCladArrayInitByConstArray(clang::Sema& semaRef,
-                                                clang::Expr* constArrE);
-
     /// Returns true if `FD` is a class static method; otherwise returns
     /// false.
     bool IsStaticMethod(const clang::FunctionDecl* FD);
@@ -640,14 +633,27 @@ clang::Sema::SemaDiagnosticBuilder diag(
     /// returns an element and does not modify the container. std::map, whose
     /// operator[] inserts, has no const operator[].
     bool hasElementAccessor(const clang::CXXRecordDecl* RD);
+    /// Whether \p MD only returns a reference to an element of a member array
+    /// of its object, or to a member of it, chosen by integral arguments. It
+    /// reads no other memory and writes nothing but its own parameters and
+    /// locals, like `T& operator()(int i, int j) { return m_a[i + j * N]; }`.
+    /// A call to it refers to the same element every time it is evaluated.
+    bool isPureElementAccessor(const clang::CXXMethodDecl* MD);
     /// Whether \p RD is classified as a contiguous container: whether
     /// clad::contiguous_container_check<RD>::value is true. Instantiating it
     /// checks a type classified so against what clad relies on.
     bool isClassifiedContiguous(clang::Sema& S, const clang::CXXRecordDecl* RD);
-    /// Whether \p E is `v[i]` on a class with an element accessor, where v
-    /// and i have no side effects. Such an expression refers to the same
-    /// element every time it is evaluated, like an array subscript.
+    /// Whether \p E is `v[i]` on a class with an element accessor, or a call
+    /// to a pure element accessor such as `m(i, j)` or `m.at(i)`, where the
+    /// object and the indices have no side effects. Such an expression refers
+    /// to the same element every time it is evaluated, like an array subscript.
     bool isPureElementAccess(const clang::Expr* E, const clang::ASTContext& C);
+    /// The object the method call \p CE is made on, with its other arguments
+    /// in \p Args: `m` and `i` in both `m.at(i)` and `m[i]`. Null if \p CE
+    /// does not call a method.
+    const clang::Expr*
+    splitMethodCall(const clang::CallExpr* CE,
+                    llvm::ArrayRef<const clang::Expr*>& Args);
 
     bool exprDependsOnVarDecl(const clang::Expr* E, const clang::VarDecl* VD);
 
@@ -657,6 +663,11 @@ clang::Sema::SemaDiagnosticBuilder diag(
     /// Whether \p CE destroys an object without running any code: a pseudo
     /// destructor call on a scalar, or a call to a trivial destructor.
     bool isNoOpDestructorCall(const clang::CallExpr* CE);
+
+    /// Whether \p CE takes the address of its argument, as `&` does but
+    /// without calling an overloaded `operator&`: std::addressof or
+    /// __builtin_addressof.
+    bool isAddressOfCall(const clang::CallExpr* CE);
 
     /// Returns true if the reverse-forward propagator for constructor \p CD is
     /// structurally elidable -- clad need not synthesize one because the plain
@@ -741,7 +752,16 @@ clang::Sema::SemaDiagnosticBuilder diag(
                                     const clang::CallExpr* CE);
 
     ///\returns a fully qualified type that is as close as coders would write.
-    clang::QualType makeTypeReadable(clang::Sema& S, clang::QualType Ty);
+    /// An alias declared inside a function is written as the type it stands
+    /// for, since only that function sees it. Aliases of \p Within stay: the
+    /// derivative of \p Within declares them again.
+    clang::QualType
+    makeTypeReadable(clang::Sema& S, clang::QualType Ty,
+                     const clang::DeclContext* Within = nullptr);
+    /// The return type of \p FD as a derivative's signature writes it. A
+    /// deduced return type may name an alias only the body of \p FD sees.
+    clang::QualType GetSignatureReturnType(clang::Sema& S,
+                                           const clang::FunctionDecl* FD);
 
     /// We need to replace std::initializer_list with clad::array in the reverse
     /// mode because the former is temporary by design and it's not possible to
@@ -794,6 +814,15 @@ clang::Sema::SemaDiagnosticBuilder diag(
     /// to them.
     void collectWrittenVars(clang::Stmt* S,
                             std::set<const clang::VarDecl*>& Written);
+
+    /// Whether \p S names a variable \p Match accepts, anywhere in it: in the
+    /// body of a lambda it contains too, and in implicit code.
+    bool namesVar(const clang::Stmt* S,
+                  llvm::function_ref<bool(const clang::VarDecl*)> Match);
+    /// Whether \p S names \p VD.
+    inline bool namesVar(const clang::Stmt* S, const clang::VarDecl* VD) {
+      return namesVar(S, [VD](const clang::VarDecl* V) { return V == VD; });
+    }
     } // namespace utils
     } // namespace clad
 

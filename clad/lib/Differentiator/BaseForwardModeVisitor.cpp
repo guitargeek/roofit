@@ -20,6 +20,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ASTLambda.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
@@ -63,10 +64,6 @@ BaseForwardModeVisitor::BaseForwardModeVisitor(DerivativeBuilder& builder,
 
 BaseForwardModeVisitor::~BaseForwardModeVisitor() {}
 
-bool IsRealNonReferenceType(QualType T) {
-  return T.getNonReferenceType()->isRealType();
-}
-
 DerivativeAndOverload BaseForwardModeVisitor::Derive() {
   const FunctionDecl* FD = m_DiffReq.Function;
   assert(m_DiffReq.Mode == DiffMode::forward ||
@@ -93,6 +90,7 @@ DerivativeAndOverload BaseForwardModeVisitor::Derive() {
 
     // Check that only one arg is requested and if the arg requested is of array
     // or pointer type, only one of the indices have been requested
+    // FIXME: implement gradient-vector products to lift this restriction.
     if (DVI.size() > 1 || (isArrayOrPointerType(diffVarInfo.param->getType()) &&
                            (diffVarInfo.paramIndexInterval.size() != 1))) {
       SourceLocation L = m_DiffReq.Args ? m_DiffReq.Args->getBeginLoc() : noLoc;
@@ -102,10 +100,6 @@ DerivativeAndOverload BaseForwardModeVisitor::Derive() {
           << L;
       return {};
     }
-
-    // FIXME: implement gradient-vector products to fix the issue.
-    assert((DVI.size() == 1) &&
-           "nested forward mode differentiation for several args is broken");
 
     // FIXME: Differentiation variable cannot always be represented just by
     // `ValueDecl*` variable. For example -- `u.mem1.mem2,`, `arr[7]` etc.
@@ -140,7 +134,7 @@ DerivativeAndOverload BaseForwardModeVisitor::Derive() {
         T = utils::ComputeMemExprPathType(m_Sema, RD, ref);
         isField = true;
       }
-      if (!IsRealNonReferenceType(T)) {
+      if (!T.getNonReferenceType()->isRealType()) {
         SourceLocation L = m_DiffReq.Args->getBeginLoc();
         diag(DiagnosticsEngine::Error, L,
              "attempted differentiation w.r.t. %select{member|parameter}0 '%1' "
@@ -868,7 +862,11 @@ StmtDiff BaseForwardModeVisitor::VisitForStmt(const ForStmt* FS) {
     StmtDiff bodyVisited = Visit(body);
     for (Stmt* S : bodyVisited.getBothStmts())
       addToCurrentBlock(S);
-    bodyResult = utils::unwrapIfSingleStmt(endBlock());
+    CompoundStmt* BodyBlock = endBlock();
+    // The body of `for (...);` adds nothing, and the loop still needs one.
+    bodyResult = utils::unwrapIfSingleStmt(BodyBlock);
+    if (!bodyResult)
+      bodyResult = BodyBlock;
   }
 
   Stmt* forStmtDiff = new (m_Context)
@@ -1210,10 +1208,6 @@ BaseForwardModeVisitor::VisitFloatingLiteral(const FloatingLiteral* FL) {
   return StmtDiff(Clone(FL), constant0);
 }
 
-std::string BaseForwardModeVisitor::GetPushForwardFunctionSuffix() {
-  return "_pushforward";
-}
-
 DiffMode BaseForwardModeVisitor::GetPushForwardMode() {
   return DiffMode::pushforward;
 }
@@ -1274,6 +1268,12 @@ StmtDiff BaseForwardModeVisitor::VisitCallExpr(const CallExpr* CE) {
   // differentiate or clone them.
   if (utils::isNoOpDestructorCall(CE))
     return {};
+  if (utils::isAddressOfCall(CE)) {
+    StmtDiff Diff = DifferentiateAddressOfCall(CE, Visit(CE->getArg(0)));
+    if (!Diff.getExpr_dx())
+      Diff.updateStmtDx(getZeroInit(CE->getType()));
+    return Diff;
+  }
   if (const LambdaExpr* LE = utils::GetCallbackLambda(CE))
     return DifferentiateCallbackCall(CE, LE);
   const FunctionDecl* FD = CE->getDirectCallee();
@@ -1655,8 +1655,6 @@ StmtDiff BaseForwardModeVisitor::VisitCallExpr(const CallExpr* CE) {
     pushforwardFnRequest.Function = FD;
     pushforwardFnRequest.Mode = GetPushForwardMode();
     pushforwardFnRequest.BaseFunctionName = utils::ComputeEffectiveFnName(FD);
-    // Silence diag outputs in nested derivation process.
-    pushforwardFnRequest.VerboseDiags = false;
     pushforwardFnRequest.inheritAnalysesFrom(m_DiffReq);
 
     FunctionDecl* pushforwardFD = nullptr;
@@ -2346,6 +2344,9 @@ BaseForwardModeVisitor::DifferentiateVarDecl(const clang::VarDecl* VD,
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
     initDx = new (m_Context) CXXNullPtrLiteralExpr(VDType, VD->getBeginLoc());
   }
+  // Without an initializer tangent, use zero rather than leave it undefined.
+  if (init && !ignoreInit && !initDx && VDType->isArithmeticType())
+    initDx = getZeroInit(VDType);
   VarDecl* VDDerived = nullptr;
   if (m_DiffReq.shouldHaveAdjointForw(VD) && (initDx || !isAlias))
     VDDerived =
@@ -2545,12 +2546,8 @@ StmtDiff BaseForwardModeVisitor::DifferentiateDeclStmt(const DeclStmt* DS) {
     } else if (isa<UsingDirectiveDecl>(D) || isa<UsingDecl>(D)) {
       // Keep it, so the derivative read back as source finds the same names.
       decls.push_back(BuildUsing(D));
-    } else if (auto* SAD = dyn_cast<StaticAssertDecl>(D)) {
-      DeclDiff<StaticAssertDecl> SADDiff = DifferentiateStaticAssertDecl(SAD);
-      if (SADDiff.getDecl())
-        decls.push_back(SADDiff.getDecl());
-      if (SADDiff.getDecl_dx())
-        declsDiff.push_back(SADDiff.getDecl_dx());
+    } else if (isa<StaticAssertDecl>(D)) {
+      // Checked when the primal was compiled, and nothing to differentiate.
     } else {
       diagUnsupported(D);
     }
@@ -2848,12 +2845,6 @@ static const SwitchCase* getContainedSwitchCaseStmt(const CompoundStmt* CS) {
   return nullptr;
 }
 
-/// Returns top switch statement in the `SwitchStack` of the given
-/// Function Scope.
-static SwitchStmt* getTopSwitchStmtOfSwitchStack(sema::FunctionScopeInfo* FSI) {
-  return FSI->SwitchStack.back().getPointer();
-}
-
 StmtDiff BaseForwardModeVisitor::VisitSwitchStmt(const SwitchStmt* SS) {
   // Scope and block for initializing derived variables for condition
   // variable and switch-init declaration.
@@ -2972,7 +2963,7 @@ BaseForwardModeVisitor::DeriveSwitchStmtBodyHelper(const Stmt* stmt,
     }
 
     SwitchStmt* activeSwitch =
-        getTopSwitchStmtOfSwitchStack(m_Sema.getCurFunction());
+        m_Sema.getCurFunction()->SwitchStack.back().getPointer();
     activeSwitch->addSwitchCase(newActiveSC);
     // Add new switch case label to the switch statement block and
     // create new scope and block for it to store statements belonging to it.
@@ -3399,12 +3390,6 @@ StmtDiff BaseForwardModeVisitor::VisitSubstNonTypeTemplateParmExpr(
   return Visit(NTTP->getReplacement());
 }
 
-DeclDiff<StaticAssertDecl>
-BaseForwardModeVisitor::DifferentiateStaticAssertDecl(
-    const clang::StaticAssertDecl* SAD) {
-  return DeclDiff<StaticAssertDecl>();
-}
-
 StmtDiff BaseForwardModeVisitor::VisitCXXStdInitializerListExpr(
     const clang::CXXStdInitializerListExpr* ILE) {
   return Visit(ILE->getSubExpr());
@@ -3427,8 +3412,8 @@ clang::Expr* BaseForwardModeVisitor::BuildCustomDerivativeConstructorPFCall(
   customPushforwardArgs.append(clonedArgs.begin(), clonedArgs.end());
   customPushforwardArgs.append(derivedArgs.begin(), derivedArgs.end());
   std::string customPushforwardName =
-      clad::utils::ComputeEffectiveFnName(CE->getConstructor()) +
-      GetPushForwardFunctionSuffix();
+      clad::utils::ComputeEffectiveFnName(CE->getConstructor()) + "_" +
+      DiffModeToString(GetPushForwardMode());
   Expr* pushforwardCall = m_Builder.BuildCallToCustomDerivativeOrNumericalDiff(
       customPushforwardName, customPushforwardArgs, getCurrentScope(), CE);
   return pushforwardCall;

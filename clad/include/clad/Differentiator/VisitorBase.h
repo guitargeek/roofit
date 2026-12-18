@@ -221,8 +221,6 @@ namespace clad {
 
     T* getDecl() { return m_data[1]; }
     T* getDecl_dx() { return m_data[0]; }
-    // Decl_dx goes first!
-    std::array<T*, 2>& getBothDecls() { return m_data; }
   };
 
   /// A base class for all common functionality for visitors
@@ -231,15 +229,14 @@ namespace clad {
   protected:
     VisitorBase(DerivativeBuilder& builder, const DiffRequest& request)
         : m_Builder(builder), m_Sema(builder.m_Sema),
-          m_CladPlugin(builder.m_CladPlugin), m_Context(builder.m_Context),
-          m_DerivativeFnScope(nullptr), m_DerivativeInFlight(false),
-          m_Derivative(nullptr), m_DiffReq(request) {}
+          m_Context(builder.m_Context), m_DerivativeFnScope(nullptr),
+          m_DerivativeInFlight(false), m_Derivative(nullptr),
+          m_DiffReq(request) {}
 
     using Stmts = llvm::SmallVector<clang::Stmt*, 16>;
 
     DerivativeBuilder& m_Builder;
     clang::Sema& m_Sema;
-    plugin::CladPlugin& m_CladPlugin;
     clang::ASTContext& m_Context;
     /// Current Scope at the point of visiting.
     /// Pointer to the topmost Scope in the created derivative function.
@@ -601,6 +598,12 @@ namespace clad {
     /// Rebuilds `&E`. Clang's implicit move assignment takes the address of an
     /// xvalue, which Sema refuses to build, so that one is created directly.
     clang::Expr* RebuildAddrOf(clang::Expr* E);
+    /// \p CE, a call that takes the address of its argument
+    /// (utils::isAddressOfCall), differentiated from \p ArgDiff, its argument
+    /// differentiated: the call again, and the address of the argument's
+    /// derivative when it has one. Neither calls an overloaded operator&.
+    StmtDiff DifferentiateAddressOfCall(const clang::CallExpr* CE,
+                                        StmtDiff ArgDiff);
     /// A shorthand to simplify syntax for creation of new expressions.
     /// This function uses m_Sema.BuildBin internally to build binary
     /// operations. A typical usage of this function looks like the following:
@@ -942,20 +945,6 @@ namespace clad {
         clang::Expr* Value, clang::QualType T,
         llvm::function_ref<clang::Expr*(clang::Expr*)> StoreValue = nullptr);
 
-    /// Assigns the Init expression to VD after performing the necessary
-    /// implicit conversion. This is required as clang doesn't add implicit
-    /// conversions while assigning values to variables which are initialized
-    /// after it is already declared.
-    void PerformImplicitConversionAndAssign(clang::VarDecl* VD,
-                                            clang::Expr* Init) {
-      // Implicitly convert Init into the type of VD
-      clang::ActionResult<clang::Expr*> ICAR = m_Sema.PerformImplicitConversion(
-          Init, VD->getType(), CLAD_COMPAT_CLANG20_SemaAACasting);
-      assert(!ICAR.isInvalid() && "Invalid implicit conversion!");
-      // Assign the resulting expression to the variable declaration
-      SetDeclInit(VD, ICAR.get());
-    }
-
     /// Build a call to member function through Base expr and using the function
     /// name.
     ///
@@ -1111,7 +1100,6 @@ namespace clad {
         clang::Expr* CUDAExecConfig = nullptr,
         clang::Expr* targetTangent = nullptr);
 
-    clang::QualType DetermineCladArrayValueType(clang::QualType T);
     /// Find the derived function if present in the DerivedFnCollector.
     ///
     /// \param[in] request The request to find the derived function.

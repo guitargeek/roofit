@@ -31,11 +31,9 @@ arguments.
 #include "RooAbsData.h"
 #include "RooAbsReal.h"
 #include "RooAbsPdf.h"
-#include "RooErrorHandler.h"
 #include "RooArgSet.h"
 #include "RooMsgService.h"
 #include "RooHelpers.h"
-#include "RooAbsCategoryLValue.h"
 
 
 
@@ -85,10 +83,11 @@ void RooConstraintSum::doEval(RooFit::EvalContext &ctx) const
 
    for (const auto comp : _set1) {
       // We only need to take the logarithm if the server didn't do it already:
-      if (!ctx.outputsLogarithm(comp))
+      if (!ctx.outputsLogarithm(comp)) {
          sum -= std::log(ctx.at(comp)[0]);
-      else
+      } else {
          sum -= ctx.at(comp)[0];
+      }
    }
 
    ctx.output()[0] = sum;

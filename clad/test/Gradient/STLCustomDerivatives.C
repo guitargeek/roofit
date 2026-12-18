@@ -323,7 +323,8 @@ struct Vec {
 };
 struct Grow {
   double e[3];
-  double& operator[](int i) { return e[i]; }
+  // Not `e[i]`: clad would read a pure element accessor directly.
+  double& operator[](int i) { return *(e + i); }
 };
 namespace clad {
 namespace custom_derivatives {
@@ -698,14 +699,11 @@ int main() {
 // CHECK-NEXT:     _b0[2] = x * x;
 // CHECK-NEXT:         std::array<double, 3> _d_b0 = {{.*}};
 // CHECK-NEXT:         const std::array<double, 3> b = _b0;
-// CHECK:              {{.*}}value_type [[T_BACK:_t[0-9]+]] = a.back();
-// CHECK-NEXT:         {{.*}}value_type [[T_FRONT:_t[0-9]+]] = b.front();
-// CHECK-NEXT:         {{.*}}value_type [[T_AT:_t[0-9]+]] = b.at(2);
-// CHECK-NEXT:         {
-// CHECK-NEXT:             _d_a.back() += 1 * [[T_AT]] * [[T_FRONT]];
-// CHECK:                  {{.*}}front_pullback(&b, [[T_BACK]] * 1 * [[T_AT]], &_d_b0);
+// Whether a.back() and b.front() are stored or read again depends on how the
+// standard library writes them: as a pure element accessor or not.
+// CHECK:                  {{.*}}front_pullback(&b, {{.*}}, &_d_b0);
 // CHECK-NEXT:             {{.*size_type|size_t}} _r0 = {{0U|0UL}};
-// CHECK-NEXT:             {{.*}}at_pullback(&b, 2, [[T_BACK]] * [[T_FRONT]] * 1, &_d_b0, &_r0);
+// CHECK-NEXT:             {{.*}}at_pullback(&b, 2, {{.*}}, &_d_b0, &_r0);
 // CHECK-NEXT:             {{.*size_type|size_t}} _r1 = {{0U|0UL}};
 // CHECK-NEXT:             {{.*}}operator_subscript_pullback(&b, 1, 1, &_d_b0, &_r1);
 // CHECK-NEXT:         }
@@ -1229,47 +1227,43 @@ int main() {
 // CHECK-NEXT:     int _d_j = 0;
 // CHECK-NEXT:     int j = 0;
 // CHECK-NEXT:     double _t0 = v[j];
-// CHECK-NEXT:     double _t1 = v[j];
-// CHECK-NEXT:     v[j] = x * _t1;
-// CHECK-NEXT:     double *_t2 = &g[j];
-// CHECK-NEXT:     double _t3 = *_t2;
-// CHECK-NEXT:     double _t4 = g[j];
-// CHECK-NEXT:     *_t2 = x * _t4;
-// CHECK-NEXT:     int _t5 = j;
+// CHECK-NEXT:     v[j] = x * v[j];
+// CHECK-NEXT:     double *_t1 = &g[j];
+// CHECK-NEXT:     double _t2 = *_t1;
+// CHECK-NEXT:     double _t3 = g[j];
+// CHECK-NEXT:     *_t1 = x * _t3;
+// CHECK-NEXT:     int _t4 = j;
 // CHECK-NEXT:     j = 2;
-// CHECK-NEXT:     double _t6 = v[j];
-// CHECK-NEXT:     double _t7 = v[j];
-// CHECK-NEXT:     v[j] = x * _t7;
-// CHECK-NEXT:     double _t9 = v[0];
-// CHECK-NEXT:     double _t8 = v[2];
+// CHECK-NEXT:     double _t5 = v[j];
+// CHECK-NEXT:     v[j] = x * v[j];
 // CHECK-NEXT:     {
-// CHECK-NEXT:         _d_v[0] += 1 * _t8;
-// CHECK-NEXT:         _d_v[2] += _t9 * 1;
+// CHECK-NEXT:         _d_v[0] += 1 * v[2];
+// CHECK-NEXT:         _d_v[2] += v[0] * 1;
 // CHECK-NEXT:         _d_g[0] += 1;
 // CHECK-NEXT:     }
 // CHECK-NEXT:     {
-// CHECK-NEXT:         v[j] = _t6;
+// CHECK-NEXT:         v[j] = _t5;
 // CHECK-NEXT:         double _r_d2 = _d_v[j];
 // CHECK-NEXT:         _d_v[j] = 0.;
-// CHECK-NEXT:         *_d_x += _r_d2 * _t7;
+// CHECK-NEXT:         *_d_x += _r_d2 * v[j];
 // CHECK-NEXT:         _d_v[j] += x * _r_d2;
 // CHECK-NEXT:     }
 // CHECK-NEXT:     {
-// CHECK-NEXT:         j = _t5;
+// CHECK-NEXT:         j = _t4;
 // CHECK-NEXT:         _d_j = 0;
 // CHECK-NEXT:     }
 // CHECK-NEXT:     {
-// CHECK-NEXT:         *_t2 = _t3;
+// CHECK-NEXT:         *_t1 = _t2;
 // CHECK-NEXT:         double _r_d1 = _d_g[j];
 // CHECK-NEXT:         _d_g[j] = 0.;
-// CHECK-NEXT:         *_d_x += _r_d1 * _t4;
+// CHECK-NEXT:         *_d_x += _r_d1 * _t3;
 // CHECK-NEXT:         _d_g[j] += x * _r_d1;
 // CHECK-NEXT:     }
 // CHECK-NEXT:     {
 // CHECK-NEXT:         v[j] = _t0;
 // CHECK-NEXT:         double _r_d0 = _d_v[j];
 // CHECK-NEXT:         _d_v[j] = 0.;
-// CHECK-NEXT:         *_d_x += _r_d0 * _t1;
+// CHECK-NEXT:         *_d_x += _r_d0 * v[j];
 // CHECK-NEXT:         _d_v[j] += x * _r_d0;
 // CHECK-NEXT:     }
 // CHECK-NEXT: }

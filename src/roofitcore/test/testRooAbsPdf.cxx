@@ -22,6 +22,7 @@
 #include <RooRandom.h>
 #include <RooRealVar.h>
 #include <RooSimultaneous.h>
+#include <RooUniform.h>
 #include <RooWorkspace.h>
 
 #include <TArrayD.h>
@@ -177,6 +178,128 @@ TEST(RooAbsPdf, ConditionalFitBatchMode)
          << "Stream contents: " << hijack.str();
       ++iMean;
    }
+}
+
+// GitHub issue #24610: a conditional observable kept the data token of a
+// deleted likelihood. A second likelihood with the same conditional observable
+// then threw, and one that used it as a parameter gave a wrong value.
+TEST(RooAbsPdf, ConditionalObservableLaterUsedAsParameter)
+{
+   using namespace RooFit;
+   RooHelpers::LocalChangeMsgLevel changeMsgLvl(RooFit::WARNING);
+   RooRandom::randomGenerator()->SetSeed(4321);
+
+   RooRealVar x("x", "x", 0, 10);
+   RooRealVar sx("sx", "sx", 0.8, 0.2, 2.0);
+   RooRealVar m("m", "m", 5, 3, 7);
+   RooRealVar c("c", "c", -0.2, -1, 0.5);
+   RooRealVar f("f", "f", 0.5, 0, 1);
+   RooGaussian sig("sig", "sig", x, m, sx);
+   RooExponential bkg("bkg", "bkg", x, c);
+   RooAddPdf model("model", "model", {bkg, sig}, {f});
+   RooUniform psx("psx", "psx", sx);
+   RooProdPdf joint("joint", "joint", psx, Conditional(model, x));
+
+   std::unique_ptr<RooDataSet> data{joint.generate({x, sx}, 200)};
+   std::unique_ptr<RooAbsData> dataX{data->reduce(SelectVars(x))};
+
+   // Reference: sx is a constant parameter, before it is a conditional observable.
+   sx.setConstant(true);
+   const double ref = std::unique_ptr<RooAbsReal>{model.createNLL(*dataX)}->getVal();
+
+   // Two pdfs with the same conditional observable, alive at the same time.
+   EXPECT_NO_THROW({
+      std::unique_ptr<RooAbsReal> nll1{sig.createNLL(*data, ConditionalObservables(sx))};
+      std::unique_ptr<RooAbsReal> nll2{model.createNLL(*data, ConditionalObservables(sx))};
+   });
+   EXPECT_FALSE(sx.hasDataToken());
+
+   EXPECT_DOUBLE_EQ(std::unique_ptr<RooAbsReal>{model.createNLL(*dataX)}->getVal(), ref);
+}
+
+// Follow-up of GitHub issue #24610: a global observable that took its value
+// from the dataset kept the data token of a deleted likelihood. A later
+// likelihood that used the same variable as a parameter gave a wrong value.
+TEST(RooAbsPdf, GlobalObservableLaterUsedAsParameter)
+{
+   using namespace RooFit;
+   RooHelpers::LocalChangeMsgLevel changeMsgLvl(RooFit::WARNING);
+   RooRandom::randomGenerator()->SetSeed(4321);
+
+   RooRealVar x("x", "x", -10, 10);
+   RooRealVar mu("mu", "mu", 0.5, -5, 5);
+   RooRealVar gobs("gobs", "gobs", 1.0, -5, 5);
+   RooGaussian mainPdf("mainPdf", "mainPdf", x, mu, 1.0);
+   RooGaussian constr("constr", "constr", gobs, mu, 0.5);
+   RooProdPdf model("model", "model", {mainPdf, constr});
+   // In this pdf, gobs is a plain parameter
+   RooGaussian other("other", "other", x, gobs, 2.0);
+
+   std::unique_ptr<RooDataSet> data{mainPdf.generate(x, 200)};
+   const double ref = std::unique_ptr<RooAbsReal>{other.createNLL(*data)}->getVal();
+
+   // The same data, but with a value for the global observable
+   RooDataSet dataGlobs{*data};
+   RooDataHist histGlobs{"histGlobs", "histGlobs", x, *data};
+   RooRealVar gobsInData("gobs", "gobs", 0.3);
+   dataGlobs.setGlobalObservables(gobsInData);
+   histGlobs.setGlobalObservables(gobsInData);
+
+   // Two likelihoods that take gobs from the data, alive at the same time
+   EXPECT_NO_THROW({
+      std::unique_ptr<RooAbsReal> nll1{model.createNLL(dataGlobs, GlobalObservables(gobs))};
+      std::unique_ptr<RooAbsReal> nll2{other.createNLL(dataGlobs)};
+   });
+
+   EXPECT_NO_THROW(std::unique_ptr<RooAbsReal>{other.createChi2(histGlobs)}->getVal());
+   EXPECT_FALSE(gobs.hasDataToken());
+
+   EXPECT_DOUBLE_EQ(std::unique_ptr<RooAbsReal>{other.createNLL(*data)}->getVal(), ref);
+
+   // With the global observables from the model, the likelihood still follows the user's gobs
+   std::unique_ptr<RooAbsReal> nllModel{
+      model.createNLL(dataGlobs, GlobalObservables(gobs), GlobalObservablesSource("model"))};
+   const double before = nllModel->getVal();
+   gobs.setVal(gobs.getVal() + 1.0);
+   EXPECT_NE(nllModel->getVal(), before);
+}
+
+// Follow-up of GitHub issue #24610: createNLL() for a RooSimultaneous left the
+// "__conditional__" attribute on the conditional observables of the user. A
+// later likelihood without ConditionalObservables() then still treated them as
+// conditional observables and gave a wrong value.
+TEST(RooAbsPdf, ConditionalObservableOfSimultaneousLaterNormalized)
+{
+   using namespace RooFit;
+   RooHelpers::LocalChangeMsgLevel changeMsgLvl(RooFit::WARNING);
+   RooRandom::randomGenerator()->SetSeed(4321);
+
+   RooRealVar x("x", "x", 0, 10);
+   RooRealVar sx("sx", "sx", 0.8, 0.2, 2.0);
+   RooRealVar m1("m1", "m1", 5, 3, 7);
+   RooRealVar m2("m2", "m2", 5.2, 3, 7);
+   RooGaussian g1("g1", "g1", x, m1, sx);
+   RooGaussian g2("g2", "g2", x, m2, sx);
+   RooCategory cat("cat", "cat", {{"A", 0}, {"B", 1}});
+   RooSimultaneous sim("sim", "sim", {{"A", &g1}, {"B", &g2}}, cat);
+
+   std::unique_ptr<RooDataSet> dataA{g1.generate({x, sx}, 100)};
+   std::unique_ptr<RooDataSet> dataB{g2.generate({x, sx}, 100)};
+   RooDataSet comb("comb", "comb", {x, sx}, Index(cat), Import({{"A", dataA.get()}, {"B", dataB.get()}}));
+
+   // Reference: sx is a normal observable, before it is a conditional observable.
+   const double ref = std::unique_ptr<RooAbsReal>{sim.createNLL(comb)}->getVal();
+
+   // As a conditional observable, sx is not normalized over: the value is different.
+   const double cond = std::unique_ptr<RooAbsReal>{sim.createNLL(comb, ConditionalObservables(sx))}->getVal();
+   EXPECT_NE(cond, ref);
+   EXPECT_FALSE(sx.getAttribute("__conditional__"));
+
+   EXPECT_DOUBLE_EQ(std::unique_ptr<RooAbsReal>{sim.createNLL(comb)}->getVal(), ref);
+
+   // The attribute is persistent, so it can also be set already, e.g. in a workspace from an older ROOT version
+   sx.setAttribute("__conditional__");
+   EXPECT_DOUBLE_EQ(std::unique_ptr<RooAbsReal>{sim.createNLL(comb)}->getVal(), ref);
 }
 
 // ROOT-9530: RooFit side-band fit inconsistent with fit to full range

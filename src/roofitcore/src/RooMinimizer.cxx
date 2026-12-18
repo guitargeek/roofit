@@ -45,13 +45,11 @@ Various methods are available to control verbosity or profiling.
 #include "RooCategory.h"
 #include "RooDataSet.h"
 #include "RooEvaluatorWrapper.h"
-#include "RooFit/TestStatistics/RooAbsL.h"
 #include "RooFit/TestStatistics/RooRealL.h"
 #include "RooFitResult.h"
 #include "RooHelpers.h"
 #include "RooMinimizerFcn.h"
 #include "RooMsgService.h"
-#include "RooMultiPdf.h"
 #include "RooPlot.h"
 #include "RooRealVar.h"
 #include "RooSentinel.h"
@@ -64,9 +62,7 @@ Various methods are available to control verbosity or profiling.
 #include "RooFitImplHelpers.h"
 #include "RooMinuit2Helpers.h"
 
-#include <Fit/BasicFCN.h>
 #include <Math/Minimizer.h>
-#include <TClass.h>
 #include <TGraph.h>
 #include <TMarker.h>
 
@@ -743,12 +739,12 @@ RooPlot *RooMinimizer::contour(RooRealVar &var1, RooRealVar &var2, double n1, do
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-/// Add parameters in metadata field to process timer
+/// Mark the start of the minimization in the timing trace, together with the
+/// names of the floating parameters.
 
 void RooMinimizer::addParamsToProcessTimer()
 {
 #ifdef ROOFIT_MULTIPROCESS
-   // parameter indices for use in timing heat matrix
    std::vector<std::string> parameter_names;
    for (RooAbsArg *parameter : _fcn->floatParams()) {
       parameter_names.push_back(parameter->GetName());
@@ -756,7 +752,7 @@ void RooMinimizer::addParamsToProcessTimer()
          coutI(Minimization) << "parameter name: " << parameter_names.back() << std::endl;
       }
    }
-   RooFit::MultiProcess::ProcessTimer::add_metadata(parameter_names);
+   RooFit::MultiProcess::ProcessTimer::add_marker("minimize", parameter_names);
 #else
    coutI(Minimization) << "Not adding parameters to processtimer because multiprocessing is not enabled." << std::endl;
 #endif

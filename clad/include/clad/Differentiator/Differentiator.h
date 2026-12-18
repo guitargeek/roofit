@@ -26,6 +26,10 @@
 #include "Matrix.h"
 #include "NumericalDiff.h"
 #include "RestoreTracker.h"
+// Defines clad::member_access, which lets the code clad generates read members
+// that a derivative is not allowed to access.
+// NOLINTNEXTLINE(misc-include-cleaner)
+#include "Sins.h"
 #include "Tape.h"
 
 #include <array>
@@ -1072,7 +1076,8 @@ template <class T> std::false_type is_range(...);
   }
 
   /// Generates function which computes jacobian matrix of the given function
-  /// wrt the parameters specified in `args` using reverse mode differentiation.
+  /// wrt the parameters specified in `args` using vectorized forward mode
+  /// differentiation.
   ///
   /// \param[in] f function to differentiate
   /// \param[in] args independent parameters information

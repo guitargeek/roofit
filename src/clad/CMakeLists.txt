@@ -3,13 +3,12 @@
 #
 # The copy in clad/ is kept identical to the clad repository, so that clad
 # developments made here can be applied upstream as they are. It differs only
-# by the changes listed in the README that are not upstream yet, currently the
-# opt-in CLAD_BUILT_STANDALONE in clad/CMakeLists.txt, which lets a host project
-# embed clad with add_subdirectory(). Everything else in clad/ is used as it is: clad
-# is configured as a standalone project against the LLVM and Clang found via
-# LLVM_DIR and Clang_DIR, and its targets (the clad.so plugin, cladDifferentiator,
-# clad-tblgen) are part of this build, so edits in clad/ compile on
-# cmake --build like any other change.
+# by the changes listed in the README that are not upstream yet, of which there
+# are none at the moment. Clad supports being added to a host project with
+# add_subdirectory(): it then configures itself like a standalone project,
+# against the LLVM and Clang found via LLVM_DIR and Clang_DIR, and its targets
+# (the clad.so plugin, cladDifferentiator, clad-tblgen) are part of this build,
+# so edits in clad/ compile on cmake --build like any other change.
 #
 # How the builtin clad coexists with the clad of the ROOT installation
 # --------------------------------------------------------------------
@@ -56,11 +55,11 @@ if(NOT clad_compiler_version MATCHES "clang version ${LLVM_VERSION_MAJOR}\\.")
 endif()
 message(STATUS "The builtin clad runs with ${clad_compiler}")
 
-# Embed clad/ as if it were configured on its own, see the comment at the top.
-# LLVM's HandleLLVMOptions probes the C compiler too, which this project does
-# not enable otherwise.
+# Embed clad/, see the comment at the top. LLVM's HandleLLVMOptions probes the
+# C compiler too, which this project does not enable otherwise. Clad leaves its
+# tests out by default when it is part of another project, so they are
+# requested explicitly.
 enable_language(C)
-set(CLAD_BUILT_STANDALONE 1)
 if(clad_tests)
   set(CLAD_DISABLE_TESTS OFF)
 else()

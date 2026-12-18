@@ -33,11 +33,15 @@ jobs:
       # Runs a single command using the runners shell
       - name: Prepare environment
         run: |
+          # LLVM 23 is newer than the releases that Ubuntu 26.04 came with, so it
+          # is taken from apt.llvm.org, the package repository of the LLVM project
+          sudo wget -q -O /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo "deb [signed-by=/etc/apt/trusted.gpg.d/apt.llvm.org.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list
           sudo apt update
           # python3-numpy is needed by the RooFit pythonization tests
-          sudo apt -y install libgmock-dev libgsl-dev libgtest-dev libtbb-dev nlohmann-json3-dev python3-numpy libgif-dev libglu-dev libftgl-dev libgl2ps-dev
+          sudo apt -y install libgmock-dev libgsl-dev libgtest-dev libtbb-dev python3-numpy libgif-dev libglu-dev libftgl-dev libgl2ps-dev
           # LLVM and Clang for the builtin clad, which is a Clang plugin
-          sudo apt -y install llvm-22-dev libclang-22-dev clang-22
+          sudo apt -y install llvm-23-dev libclang-23-dev clang-23
 
       # Runs a set of commands using the runners shell
       - name: Download ROOT
@@ -50,7 +54,7 @@ jobs:
           source root/bin/thisroot.sh
           mkdir build
           cd build
-          cmake -Dtesting=ON -Dmathmore=ON -DLLVM_DIR=/usr/lib/llvm-22/lib/cmake/llvm -DClang_DIR=/usr/lib/llvm-22/lib/cmake/clang -DCMAKE_INSTALL_PREFIX=../install -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
+          cmake -Dtesting=ON -Dmathmore=ON -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm -DClang_DIR=/usr/lib/llvm-23/lib/cmake/clang -DCMAKE_INSTALL_PREFIX=../install -DCMAKE_BUILD_TYPE=RelWithDebInfo ..
           cmake --build . --target install -j4
 
       - name: Test Project

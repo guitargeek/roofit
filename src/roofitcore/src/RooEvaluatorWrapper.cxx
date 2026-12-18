@@ -390,21 +390,19 @@ RooEvaluatorWrapper::RooEvaluatorWrapper(RooAbsReal &topNode, RooAbsData *data, 
                                          std::string const &rangeName, RooAbsPdf const *pdf,
                                          bool takeGlobalObservablesFromData, int nWorkers)
    : RooAbsReal{"RooEvaluatorWrapper", "RooEvaluatorWrapper"},
-     _evaluator{std::make_unique<RooFit::Evaluator>(topNode, useGPU)},
      _topNode("topNode", "top node", this, topNode, false, false),
      _data{data},
      _paramSet("paramSet", "Set of parameters", this),
      _rangeName{rangeName},
      _pdf{pdf},
-     _takeGlobalObservablesFromData{takeGlobalObservablesFromData}
+     _takeGlobalObservablesFromData{takeGlobalObservablesFromData},
+     _useGPU{useGPU},
+     _nWorkers{nWorkers}
 {
-   if (nWorkers > 1 && !useGPU) {
-      _evaluator->setNThreads(nWorkers);
-   }
    if (data) {
       setData(*data, false);
    }
-   _paramSet.add(_evaluator->getParameters());
+   _paramSet.add(evaluator().getParameters());
    for (auto const &item : _dataSpans) {
       _paramSet.remove(*_paramSet.find(item.first->GetName()));
    }
@@ -419,6 +417,9 @@ RooEvaluatorWrapper::RooEvaluatorWrapper(const RooEvaluatorWrapper &other, const
      _rangeName{other._rangeName},
      _pdf{other._pdf},
      _takeGlobalObservablesFromData{other._takeGlobalObservablesFromData},
+     _useGPU{other._useGPU},
+     _nWorkers{other._nWorkers},
+     _vectorBuffers{other._vectorBuffers},
      _dataSpans{other._dataSpans}
 {
    _paramSet.add(other._paramSet);
@@ -426,10 +427,40 @@ RooEvaluatorWrapper::RooEvaluatorWrapper(const RooEvaluatorWrapper &other, const
 
 RooEvaluatorWrapper::~RooEvaluatorWrapper() = default;
 
+/// The evaluator for the computation graph of the top node. A copy shares it
+/// with the original as long as it shares the top node.
+RooFit::Evaluator &RooEvaluatorWrapper::evaluator() const
+{
+   if (!_evaluator) {
+      _evaluator = std::make_shared<RooFit::Evaluator>(*_topNode, _useGPU);
+      if (_nWorkers > 1 && !_useGPU) {
+         _evaluator->setNThreads(_nWorkers);
+      }
+      for (auto const &item : _dataSpans) {
+         _evaluator->setInput(item.first->GetName(), item.second, false);
+      }
+   }
+   return *_evaluator;
+}
+
+/// The evaluator is bound to the nodes of the computation graph it was created
+/// for. It is dropped if the top node got replaced, as in a deep clone, or if
+/// the redirection continues into the computation graph. Otherwise, the
+/// wrapper would keep following the old nodes, in particular the parameters of
+/// the object it was cloned from.
+bool RooEvaluatorWrapper::redirectServersHook(const RooAbsCollection &newServerList, bool mustReplaceAll,
+                                              bool nameChange, bool isRecursiveStep)
+{
+   if (_evaluator && (isRecursiveStep || &_evaluator->topNode() != _topNode.absArg())) {
+      _evaluator.reset();
+   }
+   return RooAbsReal::redirectServersHook(newServerList, mustReplaceAll, nameChange, isRecursiveStep);
+}
+
 bool RooEvaluatorWrapper::getParameters(const RooArgSet *observables, RooArgSet &outputSet,
                                         bool stripDisconnected) const
 {
-   outputSet.add(_evaluator->getParameters());
+   outputSet.add(evaluator().getParameters());
    if (observables) {
       outputSet.remove(*observables, /*silent*/ false, /*matchByNameOnly*/ true);
    }
@@ -481,17 +512,19 @@ public:
 
    bool hasGradient() const { return _hasGradient; }
    bool hasHessian() const { return _hasHessian; }
-   void gradient(double *out) const
+   void gradient(std::span<double> out) const
    {
+      checkOutputSize("gradient", out.size(), _params.size());
       updateGradientVarBuffer();
-      std::fill(out, out + _params.size(), 0.0);
-      _grad(_varBuffer.data(), _observables.data(), _xlArr.data(), out);
+      std::fill(out.begin(), out.end(), 0.0);
+      _grad(_varBuffer.data(), _observables.data(), _xlArr.data(), out.data());
    }
-   void hessian(double *out) const
+   void hessian(std::span<double> out) const
    {
+      checkOutputSize("hessian", out.size(), _params.size() * _params.size());
       updateGradientVarBuffer();
-      std::fill(out, out + _params.size() * _params.size(), 0.0);
-      _hessian(_varBuffer.data(), _observables.data(), _xlArr.data(), out);
+      std::fill(out.begin(), out.end(), 0.0);
+      _hessian(_varBuffer.data(), _observables.data(), _xlArr.data(), out.data());
    }
 
    void createGradient();
@@ -511,6 +544,16 @@ public:
    loadData(RooAbsData const &data, RooSimultaneous const *simPdf, std::string const &rangeName, bool skipZeroWeights);
 
 private:
+   static void checkOutputSize(const char *funcName, std::size_t size, std::size_t expected)
+   {
+      if (size != expected) {
+         std::stringstream ss;
+         ss << "RooEvaluatorWrapper::" << funcName << "(): the output has " << size << " entries instead of "
+            << expected;
+         throw std::invalid_argument(ss.str());
+      }
+   }
+
    void updateGradientVarBuffer() const;
 
    void buildFuncAndGradFunctors();
@@ -738,6 +781,9 @@ std::string canonicalFunctionNames(std::string const &code)
 /// includes are precompiled instead, so that what is left to parse in each
 /// translation unit is MathFuncs.h itself, which is quick. The list has to
 /// follow the includes of MathFuncs.h; a missing one only costs time.
+///
+/// The headers of Math/CladDerivator.h are in here for another reason, see
+/// cladDerivatorInclude(), and for these the list has to be complete.
 std::string const &cladPreamble()
 {
    static const std::string preamble =
@@ -750,6 +796,7 @@ std::string const &cladPreamble()
       "#include <TMath.h>\n"
       "#include <Math/PdfFuncMathCore.h>\n"
       "#include <Math/ProbFuncMathCore.h>\n"
+      "#include <Math/SpecFuncMathCore.h>\n"
       "\n"
       "#include <algorithm>\n"
       "#include <cmath>\n"
@@ -763,10 +810,44 @@ std::string const &cladPreamble()
    return preamble;
 }
 
+/// Includes Math/CladDerivator.h of the ROOT installation, which has the
+/// derivatives of the ROOT math functions that clad cannot differentiate itself
+/// because it does not see their definitions, like TMath::LnGamma() or
+/// ROOT::Math::inc_gamma(). The interpreter gets them from that header, and the
+/// builtin clad needs them too: without them it falls back to numerical
+/// differentiation for the gradient, and it cannot generate the Hessian at
+/// all. The header is written for the interpreter, which takes two things to
+/// use it here:
+///
+///   * It refuses to be compiled, so it is made to believe that it is
+///     interpreted. The headers that it includes are part of the preamble, see
+///     cladPreamble(), so that the header itself is all that is parsed that
+///     way.
+///   * It includes the clad of the interpreter by its path in the ROOT
+///     installation. That has the same include guard as the builtin clad,
+///     which the preamble includes first, so it adds nothing. A ROOT that was
+///     built without clad does not have it, and then the derivatives are left
+///     out.
+///
+/// The header is not precompiled with the preamble: the libraries then miss
+/// inline functions of it that only other inline functions of it call, like
+/// landau_cdf_dv() for the Hessian of a RooLandau, and fail to load.
+std::string const &cladDerivatorInclude()
+{
+   static const std::string code = "// The derivatives of the ROOT math functions, which the interpreter\n"
+                                   "// gets from the same header.\n"
+                                   "#if __has_include(<plugins/include/clad/Differentiator/Differentiator.h>)\n"
+                                   "#define __CLING__\n"
+                                   "#include <Math/CladDerivator.h>\n"
+                                   "#undef __CLING__\n"
+                                   "#endif\n";
+   return code;
+}
+
 } // namespace
 
 /// The translation unit that the builtin clad compiles, apart from the
-/// preamble: the RooFit header that cannot be precompiled, the code that the
+/// preamble: the headers that cannot be precompiled, the code that the
 /// function depends on, and the function itself. The callers append the
 /// derivative request and the entry point that they export.
 std::string RooFuncWrapper::cladTranslationUnit() const
@@ -775,6 +856,7 @@ std::string RooFuncWrapper::cladTranslationUnit() const
    ss << "// Generated by RooFit for the builtin clad, see RooFuncWrapper.\n"
          "#include <RooFit/Detail/MathFuncs.h>\n"
          "\n"
+      << cladDerivatorInclude() << "\n"
       << _supportCode << "\n"
       << _funcCode << "\n";
    return ss.str();
@@ -1162,13 +1244,12 @@ double RooEvaluatorWrapper::evaluate() const
    if (_useGeneratedFunctionCode)
       return _funcWrapper->evaluate();
 
-   if (!_evaluator)
-      return 0.0;
+   RooFit::Evaluator &eval = evaluator();
 
-   _evaluator->setOffsetMode(hideOffset() ? RooFit::EvalContext::OffsetMode::WithoutOffset
-                                          : RooFit::EvalContext::OffsetMode::WithOffset);
+   eval.setOffsetMode(hideOffset() ? RooFit::EvalContext::OffsetMode::WithoutOffset
+                                   : RooFit::EvalContext::OffsetMode::WithOffset);
 
-   return _evaluator->run()[0];
+   return eval.run()[0];
 }
 
 bool RooEvaluatorWrapper::setData(RooAbsData &data, bool /*cloneData*/)
@@ -1183,12 +1264,13 @@ bool RooEvaluatorWrapper::setData(RooAbsData &data, bool /*cloneData*/)
    bool isInitializing = _paramSet.empty();
    const std::size_t oldSize = _dataSpans.size();
 
-   std::stack<std::vector<double>>{}.swap(_vectorBuffers);
+   // Copies of this wrapper might still use the old buffers
+   _vectorBuffers = std::make_shared<std::stack<std::vector<double>>>();
    const bool isChi2 = _topNode->getAttribute("Chi2EvaluationActive");
    bool skipZeroWeights = !isChi2 && (!_pdf || !_pdf->getAttribute("BinnedLikelihoodActive"));
    auto simPdf = dynamic_cast<RooSimultaneous const *>(_pdf);
    _dataSpans = RooFit::BatchModeDataHelpers::getDataSpans(*_data, _rangeName, simPdf, skipZeroWeights,
-                                                           _takeGlobalObservablesFromData, _vectorBuffers);
+                                                           _takeGlobalObservablesFromData, *_vectorBuffers);
    if (_rangeName.empty()) {
       validateObservableRanges(_pdf, *_data, _dataSpans);
    }
@@ -1199,7 +1281,10 @@ bool RooEvaluatorWrapper::setData(RooAbsData &data, bool /*cloneData*/)
    }
    for (auto const &item : _dataSpans) {
       const char *name = item.first->GetName();
-      _evaluator->setInput(name, item.second, false);
+      // Otherwise, the input is set when the evaluator is created
+      if (_evaluator) {
+         _evaluator->setInput(name, item.second, false);
+      }
       if (_paramSet.find(name)) {
          coutE(DataHandling) << errMsg << std::endl;
          throw std::runtime_error(errMsg);
@@ -1246,13 +1331,21 @@ void RooEvaluatorWrapper::setUseGeneratedFunctionCode(bool flag)
       createFuncWrapper();
 }
 
-void RooEvaluatorWrapper::gradient(double *out) const
+void RooEvaluatorWrapper::gradient(std::span<double> out) const
 {
+   if (!hasGradient()) {
+      throw std::runtime_error("RooEvaluatorWrapper::gradient(): no gradient code, call "
+                               "RooFit::Experimental::generateGradient() first");
+   }
    _funcWrapper->gradient(out);
 }
 
-void RooEvaluatorWrapper::hessian(double *out) const
+void RooEvaluatorWrapper::hessian(std::span<double> out) const
 {
+   if (!hasHessian()) {
+      throw std::runtime_error("RooEvaluatorWrapper::hessian(): no Hessian code, call "
+                               "RooFit::Experimental::generateHessian() first");
+   }
    _funcWrapper->hessian(out);
 }
 
@@ -1274,7 +1367,7 @@ void RooEvaluatorWrapper::writeDebugMacro(std::string const &filename) const
 
 std::unique_ptr<ChangeOperModeRAII> RooEvaluatorWrapper::setOperModes(RooAbsArg::OperMode opMode)
 {
-   return _evaluator->setOperModes(opMode);
+   return evaluator().setOperModes(opMode);
 }
 
 } // namespace RooFit::Experimental

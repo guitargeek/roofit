@@ -12,6 +12,8 @@
 
 #include <RooONNXFunc.h>
 
+#include <RooMsgService.h>
+
 #include <TBuffer.h>
 #include <TInterpreter.h>
 #include <TSystem.h>
@@ -192,7 +194,35 @@ struct RooONNXFunc::RuntimeCache {
 
    RooFit::Detail::AnyWithVoidPtr _session;
    RooFit::Detail::AnyWithVoidPtr _d_session;
+   RooFit::Detail::AnyWithVoidPtr _zero_session; ///< Zero-weight session, the tangent for forward-mode derivatives.
    Func _func = nullptr;
+   std::size_t _nInputTensors = 0;
+   bool _codegenDeclared = false;
+   /// What was declared to the interpreter, for the builtin clad, see
+   /// RooONNXFunc::codegenSupportCode(). It is here and not in the RooONNXFunc
+   /// because the copies of a RooONNXFunc share the declared code.
+   std::string _codegenSupportCode;
+
+   /// Declares code to the interpreter and collects it for the builtin clad.
+   bool declare(std::string const &code)
+   {
+      _codegenSupportCode += code;
+      _codegenSupportCode += "\n";
+      return gInterpreter->Declare(code.c_str());
+   }
+
+   /// Asks the interpreter for a derivative, and collects the same request for
+   /// the builtin clad, as a function so that it can be part of a translation
+   /// unit.
+   void requestDerivative(std::string const &requestName, std::string const &request)
+   {
+      gInterpreter->ProcessLine((request + ";").c_str());
+      _codegenSupportCode += "#pragma clad ON\n"
+                             "void " +
+                             requestName + "() {\n  " + request +
+                             ";\n}\n"
+                             "#pragma clad OFF\n\n";
+   }
 };
 
 /**
@@ -288,56 +318,16 @@ std::string _RooONNXFunc_onnxToCppWithSofie(std::uint8_t const *onnxBytes, std::
    std::string namespaceName = "TMVA_SOFIE_" + _funcName + "";
    counter++;
 
-   // Everything declared to the interpreter below is also collected for the
-   // builtin clad, which compiles the code of the functions that use this
-   // object separately, see codegenSupportCode().
-   _codegenSupportCode.clear();
-   auto declare = [this](std::string const &code) {
-      gInterpreter->Declare(code.c_str());
-      _codegenSupportCode += code;
-      _codegenSupportCode += "\n";
-   };
-
+   // Everything declared to the interpreter below, and in
+   // declareCodegenFunctions(), is also collected for the builtin clad, which
+   // compiles the code of the functions that use this object separately, see
+   // codegenSupportCode().
    std::string modelCode = onnxToCppWithSofie(_onnxBytes.data(), _onnxBytes.size(), _funcName.c_str());
-   declare(modelCode);
+   _runtime->declare(modelCode);
 
    auto nInputTensors = static_cast<unsigned long>(
       gInterpreter->ProcessLine(("std::size(" + namespaceName + "::inputTensorDims);").c_str()));
-
-   // Per-input-tensor parameter / argument lists used by the JIT'd code below.
-   std::string innerParams;       // "float const *input0, float const *input1, ..."
-   std::string innerArgs;         // "input0, input1, ..."
-   std::string outerDoubleParams; // "double const *input0, double const *input1, ..."
-   std::string cladInputs;        // "input0, input1, ..."  (for clad::gradient param spec)
-   for (std::size_t i = 0; i < nInputTensors; ++i) {
-      std::string istr = std::to_string(i);
-      if (i > 0) {
-         innerParams += ", ";
-         innerArgs += ", ";
-         outerDoubleParams += ", ";
-         cladInputs += ", ";
-      }
-      innerParams += "float const *input" + istr;
-      innerArgs += "input" + istr;
-      outerDoubleParams += "double const *input" + istr;
-      cladInputs += "input" + istr;
-   }
-
-   // Non-template inner / wrapper functions, generated with the right number of inputs.
-   {
-      std::ostringstream ss;
-      ss << "namespace " << namespaceName << " {\n\n"
-         << "float roo_inner_wrapper(Session const &session, " << innerParams << ") {\n"
-         << "   float out = 0.;\n"
-         << "   doInfer(session, " << innerArgs << ", &out);\n"
-         << "   return out;\n"
-         << "}\n\n"
-         << "float roo_wrapper(Session const &session, " << innerParams << ") {\n"
-         << "   return roo_inner_wrapper(session, " << innerArgs << ");\n"
-         << "}\n\n"
-         << "} // namespace " << namespaceName << "\n";
-      declare(ss.str());
-   }
+   _runtime->_nInputTensors = nInputTensors;
 
    // Evaluation thunk with a uniform signature regardless of the input-tensor count:
    // takes a flat float buffer and splits it into the per-tensor pointers expected by
@@ -354,16 +344,76 @@ std::string _RooONNXFunc_onnxToCppWithSofie(std::uint8_t const *onnxBytes, std::
       ss << ", out);\n"
          << "}\n"
          << "} // namespace " << namespaceName << "\n";
-      declare(ss.str());
+      _runtime->declare(ss.str());
    }
 
    std::string sessionName = "::TMVA_SOFIE_" + _funcName + "::Session";
 
    _runtime->_session.emplace(sessionName);
-   auto ptrSession = toPtrString(_runtime->_session.ptr, sessionName);
 
    _runtime->_func = reinterpret_cast<RuntimeCache::Func>(gInterpreter->ProcessLine(
       ("static_cast<void(*)(void *, float *, float const *)>(" + namespaceName + "::roo_eval_thunk);").c_str()));
+}
+
+/// Name of the function that RooFit codegen calls. Declares it on first use,
+/// so that only codegen users pay for the Clad differentiation.
+std::string RooONNXFunc::outerWrapperName() const
+{
+   declareCodegenFunctions();
+   return "TMVA_SOFIE_" + funcName() + "::roo_outer_wrapper";
+}
+
+std::string const &RooONNXFunc::codegenSupportCode() const
+{
+   declareCodegenFunctions();
+   return _runtime->_codegenSupportCode;
+}
+
+void RooONNXFunc::declareCodegenFunctions() const
+{
+   if (_runtime->_codegenDeclared) {
+      return;
+   }
+   _runtime->_codegenDeclared = true;
+
+   const std::size_t nInputTensors = _runtime->_nInputTensors;
+   std::string namespaceName = "TMVA_SOFIE_" + _funcName;
+   std::string sessionName = "::" + namespaceName + "::Session";
+   auto ptrSession = toPtrString(_runtime->_session.ptr, sessionName);
+
+   // Comma-separated list "<prefix>0, <prefix>1, ..." over the input tensors.
+   auto perTensor = [&](std::string const &prefix) {
+      std::string out;
+      for (std::size_t i = 0; i < nInputTensors; ++i) {
+         out += (i > 0 ? ", " : "") + prefix + std::to_string(i);
+      }
+      return out;
+   };
+
+   // Per-input-tensor parameter / argument lists used by the JIT'd code below.
+   std::string innerParams = perTensor("float const *input");
+   std::string innerArgs = perTensor("input");
+   std::string innerTangentParams = perTensor("float const *d_input");
+   std::string innerTangentArgs = perTensor("d_input");
+   std::string outerDoubleParams = perTensor("double const *input");
+   std::string tangentDoubleParams = perTensor("double const *d_input");
+   std::string cladInputs = perTensor("input"); // for clad::gradient param spec
+
+   // Non-template inner / wrapper functions, generated with the right number of inputs.
+   {
+      std::ostringstream ss;
+      ss << "namespace " << namespaceName << " {\n\n"
+         << "float roo_inner_wrapper(Session const &session, " << innerParams << ") {\n"
+         << "   float out = 0.;\n"
+         << "   doInfer(session, " << innerArgs << ", &out);\n"
+         << "   return out;\n"
+         << "}\n\n"
+         << "float roo_wrapper(Session const &session, " << innerParams << ") {\n"
+         << "   return roo_inner_wrapper(session, " << innerArgs << ");\n"
+         << "}\n\n"
+         << "} // namespace " << namespaceName << "\n";
+      _runtime->declare(ss.str());
+   }
 
    // hardcode the gradient for now
    _runtime->_d_session.emplace(sessionName);
@@ -371,16 +421,8 @@ std::string _RooONNXFunc_onnxToCppWithSofie(std::uint8_t const *onnxBytes, std::
 
    gInterpreter->Declare("#include <Math/CladDerivator.h>");
 
-   gInterpreter->ProcessLine(("clad::gradient(" + namespaceName + "::roo_wrapper, \"" + cladInputs + "\");").c_str());
-
-   // The same request for the builtin clad, as a function so that it can be
-   // part of a translation unit.
-   _codegenSupportCode += "#pragma clad ON\n"
-                          "void " +
-                          namespaceName + "_clad_request() {\n  clad::gradient(" + namespaceName + "::roo_wrapper, \"" +
-                          cladInputs +
-                          "\");\n}\n"
-                          "#pragma clad OFF\n\n";
+   _runtime->requestDerivative(namespaceName + "_clad_request",
+                               "clad::gradient(" + namespaceName + "::roo_wrapper, \"" + cladInputs + "\")");
 
    // The codegen call site (CodegenImpl::codegenImpl(RooONNXFunc)) passes one
    // double-array argument per input tensor. Emit roo_outer_wrapper and the matching
@@ -438,7 +480,106 @@ std::string _RooONNXFunc_onnxToCppWithSofie(std::uint8_t const *onnxBytes, std::
       ss << "}\n\n"
          << "} // namespace " << namespaceName << "\n"
          << "} // namespace clad::custom_derivatives\n";
-      declare(ss.str());
+      if (!_runtime->declare(ss.str())) {
+         throw std::runtime_error("RooONNXFunc: failed to declare the code for RooFit codegen and Clad");
+      }
+   }
+
+   // Clad Hessians are reverse-over-forward, so the opaque roo_outer_wrapper also needs a
+   // custom pushforward and pushforward_pullback. If declaring them fails, only Hessians
+   // are unavailable.
+
+   // Generates roo_inner_wrapper_pushforward as a by-product, like the gradient above
+   // does for roo_inner_wrapper_pullback.
+   _runtime->requestDerivative(namespaceName + "_clad_request_pushforward",
+                               "clad::differentiate(" + namespaceName + "::roo_wrapper, \"input0[0]\")");
+
+   // Weights are constant, so their tangent is zero. The intermediate tensors of
+   // this session serve as tangent scratch space.
+   _runtime->_zero_session.emplace(sessionName);
+   auto ptrZeroSession = toPtrString(_runtime->_zero_session.ptr, sessionName);
+   gInterpreter->ProcessLine((ptrZeroSession + "->SetWeightsToZero();").c_str());
+
+   // roo_dir = grad . d_input. Its pullback, generated by differentiating roo_dir_outer,
+   // gives all that the pushforward_pullback needs: H . d_input in the input adjoints and
+   // the gradient in the d_input adjoints. Differentiating w.r.t. d_input also avoids a
+   // clad bug: for a non-varied pointer argument, clad finds no custom helper pullback
+   // with the reduced signature and silently differentiates the BLAS calls, yielding zero.
+   {
+      std::ostringstream ss;
+      ss << "namespace " << namespaceName << " {\n\n"
+         << "float roo_dir(Session const &session, Session const &zeroSession, " << innerParams << ", "
+         << innerTangentParams << ") {\n"
+         << "   return roo_inner_wrapper_pushforward(session, " << innerArgs << ", zeroSession, " << innerTangentArgs
+         << ").pushforward;\n"
+         << "}\n\n"
+         << "float roo_dir_outer(Session const &session, Session const &zeroSession, " << innerParams << ", "
+         << innerTangentParams << ") {\n"
+         << "   return roo_dir(session, zeroSession, " << innerArgs << ", " << innerTangentArgs << ");\n"
+         << "}\n\n"
+         << "} // namespace " << namespaceName << "\n";
+      _runtime->declare(ss.str());
+   }
+   _runtime->requestDerivative(namespaceName + "_clad_request_dir", "clad::gradient(" + namespaceName +
+                                                                       "::roo_dir_outer, \"" + cladInputs + ", " +
+                                                                       innerTangentArgs + "\")");
+
+   {
+      std::ostringstream ss;
+
+      // Emits the sessions and float copies of the inputs and the tangents.
+      auto emitPrologue = [&]() {
+         ss << "    using namespace ::" << namespaceName << ";\n"
+            << "    auto &session = *" << ptrSession << ";\n"
+            << "    auto &zeroSession = *" << ptrZeroSession << ";\n";
+         for (std::size_t i = 0; i < nInputTensors; ++i) {
+            ss << "    float inputFlt" << i << "[inputTensorDims[" << i << "].total_size()];\n"
+               << "    float dInputFlt" << i << "[inputTensorDims[" << i << "].total_size()];\n"
+               << "    for (::std::size_t i = 0; i < ::std::size(inputFlt" << i << "); ++i) {\n"
+               << "       inputFlt" << i << "[i] = input" << i << "[i];\n"
+               << "       dInputFlt" << i << "[i] = d_input" << i << "[i];\n"
+               << "    }\n";
+         }
+      };
+
+      ss << "namespace clad::custom_derivatives {\n"
+         << "namespace " << namespaceName << " {\n\n"
+         << "clad::ValueAndPushforward<double, double> roo_outer_wrapper_pushforward(" << outerDoubleParams << ", "
+         << tangentDoubleParams << ") {\n";
+      emitPrologue();
+      ss << "    auto vp = roo_inner_wrapper_pushforward(session, " << perTensor("inputFlt") << ", zeroSession, "
+         << perTensor("dInputFlt") << ");\n"
+         << "    return {vp.value, vp.pushforward};\n"
+         << "}\n\n";
+
+      ss << "void roo_outer_wrapper_pushforward_pullback(" << outerDoubleParams << ", " << tangentDoubleParams
+         << ", clad::ValueAndPushforward<double, double> d_y, " << perTensor("double *d_out_input") << ", "
+         << perTensor("double *d_out_d_input") << ") {\n";
+      emitPrologue();
+      // Fresh adjoint sessions per call: clad's second-order pullback doesn't reset
+      // their adjoint state, so reused ones would accumulate it across calls.
+      ss << "    Session dSession1;\n"
+         << "    Session dSession2;\n";
+      for (std::size_t i = 0; i < nInputTensors; ++i) {
+         ss << "    float hvpFlt" << i << "[inputTensorDims[" << i << "].total_size()] = {};\n"
+            << "    float gradFlt" << i << "[inputTensorDims[" << i << "].total_size()] = {};\n";
+      }
+      ss << "    roo_dir_pullback(session, zeroSession, " << perTensor("inputFlt") << ", " << perTensor("dInputFlt")
+         << ", 1.F, &dSession1, &dSession2, " << perTensor("hvpFlt") << ", " << perTensor("gradFlt") << ");\n";
+      for (std::size_t i = 0; i < nInputTensors; ++i) {
+         ss << "    for (::std::size_t i = 0; i < ::std::size(inputFlt" << i << "); ++i) {\n"
+            << "       d_out_input" << i << "[i] += d_y.value * gradFlt" << i << "[i] + d_y.pushforward * hvpFlt" << i
+            << "[i];\n"
+            << "       d_out_d_input" << i << "[i] += d_y.pushforward * gradFlt" << i << "[i];\n"
+            << "    }\n";
+      }
+      ss << "}\n\n"
+         << "} // namespace " << namespaceName << "\n"
+         << "} // namespace clad::custom_derivatives\n";
+      if (!_runtime->declare(ss.str())) {
+         coutW(Fitting) << "RooONNXFunc::declareCodegenFunctions(" << GetName()
+                        << "): failed to declare the custom derivatives for Clad Hessians" << std::endl;
+      }
    }
 }
 

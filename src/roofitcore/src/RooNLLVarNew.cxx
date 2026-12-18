@@ -28,7 +28,6 @@ computation times.
 #include <RooHistPdf.h>
 #include <RooBatchCompute.h>
 #include <RooDataHist.h>
-#include <RooNaNPacker.h>
 #include <RooConstVar.h>
 #include <RooRealVar.h>
 #include <RooSetProxy.h>
@@ -36,13 +35,8 @@ computation times.
 
 #include "RooFitImplHelpers.h"
 
-#include <ROOT/StringUtils.hxx>
-
-#include <TClass.h>
-#include <TMath.h>
 #include <Math/Util.h>
 
-#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -222,10 +216,14 @@ RooNLLVarNew::RooNLLVarNew(const RooNLLVarNew &other, const char *name)
      _simCount{other._simCount},
      _logSimCount{other._logSimCount},
      _prefix{other._prefix},
-     _binw{other._binw}
+     _binw{other._binw},
+     _offset{other._offset}
 {
    if (other._expectedEvents) {
       _expectedEvents = std::make_unique<RooTemplateProxy<RooAbsReal>>("expectedEvents", this, *other._expectedEvents);
+   }
+   if (other._offsetPdf) {
+      _offsetPdf = std::make_unique<RooTemplateProxy<RooAbsPdf>>("offsetPdf", this, *other._offsetPdf);
    }
    if (other._binVolumes) {
       _binVolumes = std::make_unique<RooTemplateProxy<RooAbsReal>>(binVolumeVarName, this, *other._binVolumes);

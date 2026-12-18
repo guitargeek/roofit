@@ -33,16 +33,12 @@ integration is performed in the various implementations of the RooAbsIntegrator 
 #include <RooAbsCategoryLValue.h>
 #include <RooAbsRealLValue.h>
 #include <RooConstVar.h>
-#include <RooDouble.h>
-#include <RooExpensiveObjectCache.h>
-#include <RooInvTransform.h>
 #include <RooMsgService.h>
 #include <RooNameReg.h>
 #include <RooNumIntConfig.h>
 #include <RooNumIntFactory.h>
 #include <RooRealBinding.h>
 #include <RooSuperCategory.h>
-#include <RooFitImplHelpers.h>
 
 #include <iostream>
 #include <memory>
@@ -1122,7 +1118,17 @@ Int_t RooRealIntegral::getCacheAllNumeric()
 std::unique_ptr<RooAbsArg>
 RooRealIntegral::compileForNormSet(RooArgSet const &normSet, RooFit::Detail::CompileContext &ctx) const
 {
-   return RooAbsReal::compileForNormSet(_funcNormSet ? *_funcNormSet : normSet, ctx);
+   if (!_funcNormSet) {
+      // Like in getVal(), the function is normalized over the variables in
+      // the normalization set that it depends on. For example, a pdf that is
+      // integrated over its own observables to get a yield coefficient of a
+      // RooAddPdf must not be normalized over the observables of the
+      // RooAddPdf.
+      RooArgSet funcNormSet;
+      _function->getObservables(&normSet, funcNormSet);
+      return RooAbsReal::compileForNormSet(funcNormSet, ctx);
+   }
+   return RooAbsReal::compileForNormSet(*_funcNormSet, ctx);
 }
 
 /// Sort numeric integration variables in summation and integration lists.

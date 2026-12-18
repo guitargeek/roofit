@@ -18,7 +18,6 @@
 #include <RooAbsPdf.h>
 #include <RooAbsReal.h>
 #include <RooAddition.h>
-#include <RooBatchCompute.h>
 #include <RooBinSamplingPdf.h>
 #include <RooCategory.h>
 #include <RooCmdConfig.h>
@@ -49,7 +48,10 @@
 #include "RooFit/MultiProcess/Config.h"
 #endif
 
+#include <optional>
 #include <sstream>
+#include <unordered_map>
+#include <vector>
 
 using RooFit::Detail::RooNLLVarNew;
 
@@ -506,18 +508,59 @@ private:
    std::string _oldNormRange;
 };
 
+/// RAII helper that sets the `__conditional__` attribute on the conditional
+/// observables in the normalization set. RooSimultaneous::compileForNormSet()
+/// reads this attribute to remove them from the normalization sets of its
+/// channels. These are the variables of the user, so the attribute is removed
+/// again on destruction: otherwise, they would still be conditional
+/// observables in likelihoods that are created later.
+class ConditionalObsScope {
+public:
+   ConditionalObsScope(RooArgSet const &normSet, RooArgSet const &conditionalObs)
+   {
+      // Also unset it on the other variables: the attribute is persistent, so
+      // it can come from a workspace that was written before this was fixed.
+      for (RooAbsArg *arg : normSet) {
+         const bool isConditional = conditionalObs.find(arg->GetName()) != nullptr;
+         arg->setAttribute("__conditional__", isConditional);
+         if (isConditional) {
+            _marked.push_back(arg);
+         }
+      }
+   }
+   ConditionalObsScope(ConditionalObsScope const &) = delete;
+   ConditionalObsScope &operator=(ConditionalObsScope const &) = delete;
+   ~ConditionalObsScope()
+   {
+      for (RooAbsArg *arg : _marked) {
+         arg->setAttribute("__conditional__", false);
+      }
+   }
+
+private:
+   std::vector<RooAbsArg *> _marked;
+};
+
 /// Shared `compileForNormSet` sequence used by both the NLL and chi2 CPU
 /// backends. Sets up the reduced normalization range via `NormRangeScope`,
 /// then runs the graph compilation. When `likelihoodMode` is true the
 /// CompileContext is flagged accordingly (enabling binned-likelihood
 /// optimisations in the compiled pdf). The returned compiled pdf has
 /// `fixAddCoefRange` already applied when `addCoefRangeName` is non-empty.
-std::unique_ptr<RooAbsPdf> compilePdfForFit(RooAbsPdf &pdf, RooArgSet const &normSet, const char *rangeName,
-                                            bool splitRange, const char *addCoefRangeName, bool likelihoodMode)
+/// The `observables` are all the variables that take their values from the
+/// dataset. They can be more than the `normSet`, which doesn't include the
+/// conditional observables.
+std::unique_ptr<RooAbsPdf> compilePdfForFit(RooAbsPdf &pdf, RooArgSet const &observables, RooArgSet const &normSet,
+                                            const char *rangeName, bool splitRange, const char *addCoefRangeName,
+                                            bool likelihoodMode)
 {
    NormRangeScope scope{pdf, rangeName, splitRange};
 
-   RooFit::Detail::CompileContext ctx{normSet};
+   // The CompileContext clones the variables in the set that it is created
+   // with, and leaves the other ones, i.e. the parameters, as they are. So it
+   // needs all the observables, and not only the normalization set: otherwise,
+   // the compiled pdf would use the conditional observables of the user.
+   RooFit::Detail::CompileContext ctx{observables};
    ctx.setLikelihoodMode(likelihoodMode);
    std::unique_ptr<RooAbsArg> head = pdf.compileForNormSet(normSet, ctx);
    std::unique_ptr<RooAbsPdf> pdfClone{&dynamic_cast<RooAbsPdf &>(*head.release())};
@@ -526,6 +569,34 @@ std::unique_ptr<RooAbsPdf> compilePdfForFit(RooAbsPdf &pdf, RooArgSet const &nor
       pdfClone->fixAddCoefRange(addCoefRangeName, false);
    }
    return pdfClone;
+}
+
+/// Replace the global observables in the computation graph of `nll` by clones
+/// that are owned by `nll`. This is for the global observables that take
+/// their values from the dataset: like the observables, they must not be the
+/// variables of the user, because the Evaluator sets a data token on them.
+/// The pdf, the constraint terms and the channels of a RooSimultaneous are
+/// each compiled with their own CompileContext, but the dataset can only fill
+/// one variable per name. That's why the same clone is put in everywhere,
+/// after the compilation.
+void cloneGlobalObservables(RooAbsReal &nll, RooArgSet const &dataGlobalObservables)
+{
+   RooArgSet globs;
+   nll.getObservables(&dataGlobalObservables, globs, /*valueOnly=*/false);
+
+   std::unordered_map<RooAbsArg *, RooAbsArg *> replacements;
+   for (RooAbsArg *glob : globs) {
+      std::unique_ptr<RooAbsArg> clone{static_cast<RooAbsArg *>(glob->Clone())};
+      replacements[glob] = clone.get();
+      nll.addOwnedComponents(std::move(clone));
+   }
+
+   // A set, such that each node is visited once also if it is reached on several paths.
+   RooArgSet nodes;
+   nll.treeNodeServerList(&nodes);
+   for (RooAbsArg *node : nodes) {
+      node->redirectServers(replacements);
+   }
 }
 
 std::unique_ptr<RooAbsReal> createNLLNew(RooAbsPdf &pdf, RooAbsData &data, std::unique_ptr<RooAbsReal> &&constraints,
@@ -906,21 +977,22 @@ std::unique_ptr<RooAbsReal> createNLL(RooAbsPdf &pdf, RooAbsData &data, const Ro
 
    RooArgSet normSet;
    pdf.getObservables(data.get(), normSet);
+   // The conditional observables are removed from the normalization set
+   // below, but they are observables nevertheless.
+   const RooArgSet observables{normSet};
 
+   std::optional<ConditionalObsScope> conditionalObsScope;
    auto *simPdfForProjDeps = dynamic_cast<RooSimultaneous const *>(&pdf);
    if (simPdfForProjDeps && simPdfForProjDeps->indexCatIsObservable(normSet)) {
-      for (auto i : projDeps) {
-         auto res = normSet.find(i->GetName());
-         if (res != nullptr) {
-            res->setAttribute("__conditional__");
-         }
-      }
+      conditionalObsScope.emplace(normSet, projDeps);
    } else {
       normSet.remove(projDeps);
    }
 
    std::unique_ptr<RooAbsPdf> pdfClone =
-      compilePdfForFit(pdf, normSet, rangeName, splitRange, addCoefRangeName, /*likelihoodMode=*/true);
+      compilePdfForFit(pdf, observables, normSet, rangeName, splitRange, addCoefRangeName, /*likelihoodMode=*/true);
+   // The attribute was only needed for the compilation.
+   conditionalObsScope.reset();
 
    if (addCoefRangeName) {
       oocxcoutI(&pdf, Fitting) << "RooAbsPdf::fitTo(" << pdf.GetName()
@@ -936,6 +1008,10 @@ std::unique_ptr<RooAbsReal> createNLL(RooAbsPdf &pdf, RooAbsData &data, const Ro
 
    auto nll = createNLLNew(*pdfClone, data, std::move(compiledConstr), rangeName ? rangeName : "", projDeps, ext,
                            pc.getDouble("IntegrateBins"), offset);
+
+   if (takeGlobalObservablesFromData && data.getGlobalObservables()) {
+      cloneGlobalObservables(*nll, *data.getGlobalObservables());
+   }
 
    const double correction = pdfClone->getCorrection();
 
@@ -1068,8 +1144,9 @@ std::unique_ptr<RooAbsReal> createChi2(RooAbsReal &real, RooDataHist &data, cons
                               << ") fixing normalization set for coefficient determination to observables in data\n";
       pdf->fixAddCoefNormalization(normSet, false);
 
+      // No conditional observables here: all observables are normalized over.
       std::unique_ptr<RooAbsPdf> pdfClone =
-         compilePdfForFit(*pdf, normSet, rangeName, splitRange, pc.getString("addCoefRange", nullptr, true),
+         compilePdfForFit(*pdf, normSet, normSet, rangeName, splitRange, pc.getString("addCoefRange", nullptr, true),
                           /*likelihoodMode=*/false);
 
       RooArgList binSamplingPdfs;
@@ -1090,6 +1167,10 @@ std::unique_ptr<RooAbsReal> createChi2(RooAbsReal &real, RooDataHist &data, cons
          cfg.extended = extended;
          cfg.chi2ErrorType = etype;
          chi2 = std::make_unique<RooNLLVarNew>(baseName.c_str(), baseName.c_str(), finalPdf, observables, cfg);
+      }
+
+      if (data.getGlobalObservables()) {
+         cloneGlobalObservables(*chi2, *data.getGlobalObservables());
       }
 
       wrapper = std::make_unique<RooFit::Experimental::RooEvaluatorWrapper>(

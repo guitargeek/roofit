@@ -174,7 +174,7 @@ namespace clad {
                                      clang::StorageClass SC) {
     // The type as written where the primal declared it may name things only
     // that scope sees: a member typedef, a template its namespace opens.
-    Type = utils::makeTypeReadable(m_Sema, Type);
+    Type = utils::makeTypeReadable(m_Sema, Type, m_DiffReq.Function);
     SourceLocation Loc = GenLoc();
     auto* VD = VarDecl::Create(m_Context, m_Sema.CurContext, Loc, Loc,
                                Identifier, Type, TSI, SC);
@@ -396,7 +396,8 @@ namespace clad {
         return nullptr;
       }
       auto Readable = [&](TypeSourceInfo* TSI) {
-        QualType T = utils::makeTypeReadable(S, TSI->getType());
+        QualType T =
+            utils::makeTypeReadable(S, TSI->getType(), m_V.m_DiffReq.Function);
         return C.getTrivialTypeSourceInfo(T, TSI->getTypeLoc().getBeginLoc());
       };
       if (auto* CE = dyn_cast<ExplicitCastExpr>(E)) {
@@ -803,6 +804,24 @@ namespace clad {
         m_Context, E, UO_AddrOf, m_Context.getPointerType(E->getType()),
         CLAD_COMPAT_ExprValueKind_R_or_PR_Value, OK_Ordinary, GenLoc(),
         /*CanOverflow=*/false, FPOptionsOverride());
+  }
+
+  StmtDiff VisitorBase::DifferentiateAddressOfCall(const CallExpr* CE,
+                                                   StmtDiff ArgDiff) {
+    llvm::SmallVector<Expr*, 1> Args{ArgDiff.getExpr()};
+    // The callee as named, without the conversion to a function pointer: a
+    // builtin is checked by its own rules, not by its nominal type.
+    Expr* Callee = Clone(CE->getCallee()->IgnoreImpCasts());
+    Expr* Call =
+        m_Sema.ActOnCallExpr(getCurrentScope(), Callee, noLoc, Args, noLoc)
+            .get();
+    // A derivative that is no object, such as a synthesized zero, has no
+    // address.
+    Expr* Dx = ArgDiff.getExpr_dx();
+    if (!Dx || !Dx->isGLValue())
+      return StmtDiff(Call);
+    llvm::SmallVector<Expr*, 1> DxArgs{Dx};
+    return {Call, GetFunctionCall("clad_addressof", "", DxArgs)};
   }
 
   Expr* VisitorBase::ResolveUnaryMinus(Expr* E, SourceLocation OpLoc) {
@@ -1324,14 +1343,6 @@ namespace clad {
                                /*AddToContext=*/false);
     }
     return newPVD;
-  }
-
-  QualType VisitorBase::DetermineCladArrayValueType(clang::QualType T) {
-    assert(isCladArrayType(T) && "Not a clad::array or clad::array_ref type");
-    auto specialization =
-        cast<ClassTemplateSpecializationDecl>(T->getAsCXXRecordDecl());
-    auto& TAL = specialization->getTemplateArgs();
-    return TAL.get(0).getAsType();
   }
 
   void VisitorBase::ComputeEffectiveDOperands(StmtDiff& LDiff, StmtDiff& RDiff,

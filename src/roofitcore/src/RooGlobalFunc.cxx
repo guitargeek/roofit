@@ -38,6 +38,8 @@
 #include <TInterpreter.h>
 
 #include <algorithm>
+#include <sstream>
+#include <stdexcept>
 
 namespace RooFit {
 
@@ -136,6 +138,32 @@ void writeCodegenDebugMacro(RooAbsReal const &absReal, std::string const &name)
    if (auto *wrapper = dynamic_cast<RooEvaluatorWrapper const *>(&absReal)) {
       wrapper->writeDebugMacro(name);
    }
+}
+
+namespace {
+
+RooEvaluatorWrapper &evaluatorWrapper(RooAbsReal &absReal, const char *funcName)
+{
+   auto *wrapper = dynamic_cast<RooEvaluatorWrapper *>(&absReal);
+   if (!wrapper) {
+      std::stringstream ss;
+      ss << "RooFit::Experimental::" << funcName << "(" << absReal.GetName()
+         << "): only supported for functions created with RooAbsPdf::createNLL() or RooAbsReal::createChi2()";
+      throw std::invalid_argument(ss.str());
+   }
+   return *wrapper;
+}
+
+} // namespace
+
+void generateGradient(RooAbsReal &absReal)
+{
+   evaluatorWrapper(absReal, "generateGradient").generateGradient();
+}
+
+void generateHessian(RooAbsReal &absReal)
+{
+   evaluatorWrapper(absReal, "generateHessian").generateHessian();
 }
 
 } // namespace Experimental
@@ -1140,6 +1168,35 @@ RooCmdArg LinkFlatMap(FlatMap<std::string, RooAbsData *> const &args)
 {
    return processFlatMap("LinkDataSliceMany", processLinkItem<RooAbsData>, args);
 }
+
+namespace PySpan {
+
+void getRealValues(RooAbsCollection const &coll, double *out, std::size_t n)
+{
+   coll.getRealValues({out, n});
+}
+
+void setRealValues(RooAbsCollection &coll, double const *values, std::size_t n)
+{
+   coll.setRealValues({values, n});
+}
+
+void getRanges(RooAbsCollection const &coll, double *lower, double *upper, std::size_t n, const char *rangeName)
+{
+   coll.getRanges({lower, n}, {upper, n}, rangeName);
+}
+
+void gradient(RooAbsReal const &func, double *out, std::size_t n)
+{
+   func.gradient({out, n});
+}
+
+void hessian(RooAbsReal const &func, double *out, std::size_t n)
+{
+   func.hessian({out, n});
+}
+
+} // namespace PySpan
 
 } // namespace Detail
 

@@ -23,6 +23,7 @@
 #include "ROOT/RConfig.hxx"
 #include <TColor.h>
 
+#include <cstddef>
 #include <map>
 #include <string>
 
@@ -85,6 +86,25 @@ inline void writeCodegenDebugMacro(std::unique_ptr<RooAbsReal> const &absReal, s
 {
    return writeCodegenDebugMacro(*absReal, name);
 }
+
+/// Generate the code for the gradient of a likelihood or chi-square function
+/// with automatic differentiation, so that RooAbsReal::gradient() can evaluate
+/// it. The function value is still computed like before.
+///
+/// RooAbsReal::gradient() writes one entry for each parameter into its output,
+/// in the order of `absReal.getParameters(nullptr, params, false)`. This
+/// includes the constant parameters. The output must have exactly this size.
+///
+/// \param absReal Function created with RooAbsPdf::createNLL() or RooAbsReal::createChi2().
+/// \throws std::invalid_argument if `absReal` was not created by one of these
+///         functions, and std::runtime_error if a component of the model
+///         doesn't support code generation or if ROOT was built without Clad.
+void generateGradient(RooAbsReal &absReal);
+
+/// Like generateGradient(), but for the Hessian matrix, which
+/// RooAbsReal::hessian() evaluates. Its output holds the full matrix, with
+/// one row and column for each parameter.
+void generateHessian(RooAbsReal &absReal);
 
 } // Experimental
 
@@ -502,6 +522,20 @@ RooCmdArg ImportFlatMap(FlatMap<std::string, RooDataHist *> const &args);
 RooCmdArg ImportFlatMap(FlatMap<std::string, TH1 *> const &args);
 RooCmdArg ImportFlatMap(FlatMap<std::string, RooDataSet *> const &args);
 RooCmdArg LinkFlatMap(FlatMap<std::string, RooAbsData *> const &args);
+
+// Variants of functions that take a std::span, taking a pointer and a size instead. The pythonizations pass NumPy
+// arrays through them, because the bindings can't convert these to the std::span backport of C++17 builds. They are
+// compiled, because an exception that passes through a function declared to the interpreter is not caught on macOS.
+namespace PySpan {
+
+void getRealValues(RooAbsCollection const &coll, double *out, std::size_t n);
+void setRealValues(RooAbsCollection &coll, double const *values, std::size_t n);
+void getRanges(RooAbsCollection const &coll, double *lower, double *upper, std::size_t n,
+               const char *rangeName = nullptr);
+void gradient(RooAbsReal const &func, double *out, std::size_t n);
+void hessian(RooAbsReal const &func, double *out, std::size_t n);
+
+} // namespace PySpan
 
 } // namespace Detail
 

@@ -32,7 +32,6 @@ for changes to trigger a refilling of the cache histogram.
 #include "RooMsgService.h"
 #include "RooDataHist.h"
 #include "RooHistPdf.h"
-#include "RooExpensiveObjectCache.h"
 #include "RooFit/Detail/RooNormalizedPdf.h"
 
 
@@ -57,7 +56,10 @@ RooAbsCachedPdf::RooAbsCachedPdf(const RooAbsCachedPdf& other, const char* name)
    RooAbsPdf(other,name),
    _cacheMgr(other._cacheMgr,this),
    _ipOrder(other._ipOrder),
-   _disableCache(other._disableCache)
+   _anaReg(other._anaReg),
+   _disableCache(other._disableCache),
+   _compiledNormSet(other._compiledNormSet),
+   _hasCompiledNormSet(other._hasCompiledNormSet)
  {
  }
 

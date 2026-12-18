@@ -182,16 +182,13 @@ with `-Dbuiltin_clad=OFF` to use the clad inside the ROOT installation instead,
 which then has to be a ROOT built with clad.
 
 `clad/` is a copy of the clad repository (currently of clad master at
-`a080049a`) and is kept identical to it apart from the changes listed below,
-so that changes made here apply to clad as they are. Syncing replaces the
-directory with a newer clad while keeping these changes, as a 3-way merge. All
-of clad's targets, the `clad.so` plugin, `cladDifferentiator` and
+`a828d26c`) and is kept identical to it apart from changes that are not
+upstream yet, so that changes made here apply to clad as they are. Syncing
+replaces the directory with a newer clad while keeping such changes, as a 3-way
+merge. All of clad's targets, the `clad.so` plugin, `cladDifferentiator` and
 `clad-tblgen`, are part of this build, so edits anywhere in `clad/` compile on
-`cmake --build`. Until it is upstream, the copy carries this change that this
-integration needs:
-
-* `clad/CMakeLists.txt`: the `CLAD_BUILT_STANDALONE` opt-in, which lets a
-  host project embed clad with `add_subdirectory()`.
+`cmake --build`. At the moment the copy carries no local changes: clad can be
+embedded in a host project with `add_subdirectory()` as it is.
 
 ### Why the builtin clad does not run inside the interpreter
 
@@ -215,7 +212,7 @@ are documented in [`src/clad/CMakeLists.txt`](src/clad/CMakeLists.txt).
 This has a few consequences that are good for development:
 
 * The builtin clad can be built against any LLVM that clad supports, which
-  need not be the LLVM inside ROOT. The flake uses LLVM 22.
+  need not be the LLVM inside ROOT. The flake uses LLVM 23.
 * The generated source, the code that clad generated, and the compiled library
   with debug info are all files on disk, in a temporary directory that is
   removed at exit. Set `ROOFIT_CLAD_WORKDIR=<dir>` to keep them in `<dir>`,
@@ -238,6 +235,16 @@ check:
   directive, which the clad plugin only sees while the header is lexed, and a
   precompiled header is not lexed again. The headers that it includes are
   precompiled instead, see `cladPreamble()` in `RooEvaluatorWrapper.cxx`.
+
+The derivatives of the ROOT math functions that clad cannot differentiate on
+its own, because their definitions are in the ROOT libraries, like
+`TMath::LnGamma()`, come from `Math/CladDerivator.h` of the ROOT installation.
+That is the header that the interpreter uses for the same purpose, and each
+translation unit includes it, see `cladDerivatorInclude()` in
+`RooEvaluatorWrapper.cxx`. The header includes the clad headers of the
+interpreter, so this takes a ROOT that was built with clad. With a ROOT without
+clad, the builtin clad differentiates these functions numerically, which gives
+gradients but no Hessians.
 
 ### Building
 

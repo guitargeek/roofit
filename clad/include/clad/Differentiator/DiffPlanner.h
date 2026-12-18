@@ -411,6 +411,11 @@ public:
   /// reverse_forw. The pullback may not re-execute the callee, so the caller
   /// saves and restores the memory the call writes.
   std::set<const clang::Expr*> NonReplayingCalls;
+  /// The calls in this function whose pullback clad generates from a body
+  /// that touches memory only by storing into its pointer parameters
+  /// (touchesOnlyOutputs). That pullback leaves the stores out, so it reads
+  /// and writes none of the memory the call's arguments point to.
+  std::set<const clang::Expr*> OutputOnlyCalls;
   /// The operator[] calls in this function whose custom reverse_forw is
   /// elidable. The derivative accesses the returned element directly, like an
   /// array subscript, instead of calling the reverse_forw.
@@ -447,8 +452,6 @@ public:
   /// If function appears in the call to clad::gradient/differentiate,
   /// the call must be updated and the first arg replaced by the derivative.
   bool CallUpdateRequired = false;
-  /// A flag to enable/disable diag warnings/errors during differentiation.
-  bool VerboseDiags = false;
   /// Whether each analysis runs for this request. One member per entry in
   /// Analyses.td, spelled Enable\<Id\>Analysis.
 #define CLAD_ANALYSIS(Id, Name, Legacy, Default, FirstBit, Desc)               \
@@ -796,13 +799,9 @@ public:
     return m_ActivityRunInfo.VariedS;
   }
 
-  void addUsefulDecl(const clang::VarDecl* init) {
-    m_UsefulRunInfo.UsefulDecls.insert(init);
-  }
   std::set<const clang::VarDecl*>& getUsefulDecls() const {
     return m_UsefulRunInfo.UsefulDecls;
   }
-  bool HasTbrAnalysisRun() const { return m_TbrRunInfo.HasAnalysisRun; }
 };
 
   /// \ingroup pipeline

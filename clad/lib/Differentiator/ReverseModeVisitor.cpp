@@ -202,9 +202,8 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
         Slots.Indices.push_back(Idx);
       }
       Expr* Slot = Slots.Last();
-      Slots.Push = isa<ArrayType>(type)
-                       ? BuildArrayAssignment(Slot, E, direction::forward)
-                       : BuildOp(BO_Assign, Slot, E);
+      Slots.Push = isa<ArrayType>(type) ? BuildArrayAssignment(Slot, E)
+                                        : BuildOp(BO_Assign, Slot, E);
       Slots.Pop = Slots.Last();
       return Slots;
     }
@@ -790,8 +789,9 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
       // Build the placement new.
       Expr* initCall = nullptr;
       if (thisExpr) {
-        TypeSourceInfo* baseTSI = CI->getTypeSourceInfo();
-        QualType baseTy = baseTSI->getType();
+        QualType baseTy = utils::makeTypeReadable(
+            m_Sema, CI->getTypeSourceInfo()->getType(), m_DiffReq.Function);
+        TypeSourceInfo* baseTSI = m_Context.getTrivialTypeSourceInfo(baseTy);
         if (CI->isBaseInitializer()) {
           Expr* placementArg = thisExpr;
           // If a base initializer is used, we need to explicitly cast the
@@ -1063,17 +1063,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
       if (m_ExternalSource)
         m_ExternalSource->ActBeforeDifferentiatingStmtInVisitCompoundStmt();
       StmtDiff SDiff = DifferentiateSingleStmt(S);
-      // A call whose results nothing reads need not run: its reverse puts
-      // back what it changed.
-      // A dead store is left out only as the plain assignment: anything else
-      // records a value its reverse sweep reads back.
-      bool skip = m_DiffReq.isUnreadCall(S);
-      if (skip && isa<BinaryOperator>(S)) {
-        const auto* Fwd = dyn_cast_or_null<BinaryOperator>(SDiff.getStmt());
-        skip = Fwd && Fwd->getOpcode() == BO_Assign;
-      }
-      if (!skip)
-        addToCurrentBlock(SDiff.getStmt(), direction::forward);
+      addToCurrentBlock(SDiff.getStmt(), direction::forward);
       Stmt* rev = SDiff.getStmt_dx();
       if (rev && skipRestAlways) {
         rev = nullptr;
@@ -2369,7 +2359,8 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
       }
       if (!init)
         init = getZeroInit(dArgTy);
-      QualType ReadableTy = utils::makeTypeReadable(m_Sema, dArgTy);
+      QualType ReadableTy =
+          utils::makeTypeReadable(m_Sema, dArgTy, m_DiffReq.Function);
       VarDecl* dArgDecl = BuildVarDecl(ReadableTy, "_r", init);
       PreCallStmts.push_back(BuildDeclStmt(dArgDecl));
       DeclRefExpr* dArgRef = BuildDeclRef(dArgDecl);
@@ -2577,19 +2568,51 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     return false;
   }
 
+  /// \p Adjoint, cast to \p ParamTy where it differs from it only in being
+  /// const: a pointer to a const object passed for a pointer to it, or a const
+  /// object for a reference to it.
+  static Expr* castAwayAdjointConst(Sema& S, Expr* Adjoint, QualType ParamTy) {
+    ASTContext& C = S.getASTContext();
+    QualType ArgTy = Adjoint->getType();
+    QualType Want;
+    QualType Have;
+    if (ParamTy->isPointerType() && ArgTy->isPointerType()) {
+      Want = ParamTy->getPointeeType();
+      Have = ArgTy->getPointeeType();
+    } else if (ParamTy->isLValueReferenceType() && Adjoint->isLValue()) {
+      Want = ParamTy.getNonReferenceType();
+      Have = ArgTy;
+    }
+    if (Want.isNull() || Want.isConstQualified() || !Have.isConstQualified() ||
+        !C.hasSameUnqualifiedType(Want, Have))
+      return Adjoint;
+    ExprResult Cast = S.BuildCXXNamedCast(noLoc, tok::TokenKind::kw_const_cast,
+                                          C.getTrivialTypeSourceInfo(ParamTy),
+                                          Adjoint, noLoc, noLoc);
+    return Cast.isUsable() ? Cast.get() : Adjoint;
+  }
+
   StmtDiff ReverseModeVisitor::VisitCallExpr(const CallExpr* CE) {
     // FIXME: Add general support for non-direct calls
     // Pseudo and trivial destructors do nothing and there's no need to
     // differentiate or clone them.
     if (utils::isNoOpDestructorCall(CE))
       return {};
+    if (utils::isAddressOfCall(CE))
+      return DifferentiateAddressOfCall(CE, Visit(CE->getArg(0)));
     const FunctionDecl* FD = CE->getDirectCallee();
     if (!FD) {
       diagUnsupportedIndirectCalls(CE);
       return StmtDiff(Clone(CE));
     }
-    if (CallExpr* typed = utils::BuildTypedByteCopy(m_Sema, CE))
-      return Visit(typed);
+    // A byte copy of floating-point data is differentiated as the element-wise
+    // copy it stands for. That call is not in the body; what the body does
+    // with the value is asked of the call that is.
+    const CallExpr* InBody = CE;
+    if (CallExpr* typed = utils::BuildTypedByteCopy(m_Sema, CE)) {
+      CE = typed;
+      FD = typed->getDirectCallee();
+    }
     if (const LambdaExpr* LE = utils::GetCallbackLambda(CE))
       return DifferentiateCallbackCall(CE, LE);
 
@@ -2696,10 +2719,12 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     calleeFnForwPassReq.BaseFunctionName =
         clad::utils::ComputeEffectiveFnName(FD);
     FunctionDecl* calleeFnForwPassFD = FindDerivedFunction(calleeFnForwPassReq);
+    // A pure element accessor called on the adjoint object gives the adjoint
+    // of the element, as an elidable custom reverse_forw does.
     bool elideReverseForw =
         (calleeFnForwPassFD &&
          utils::hasElidableReverseForwAttribute(calleeFnForwPassFD)) ||
-        isCastSem;
+        isCastSem || m_DiffReq.ElementAccesses.count(CE);
     bool usingRestoreTracker = false;
     QualType trackerType = utils::GetRestoreTrackerType(m_Sema);
     // We need to check if the last parameter is actually a tracker because
@@ -2712,6 +2737,11 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
             m_Context, utils::GetValueType(lastParamType), trackerType);
       }
     }
+    // The forward sweep leaves out a call nothing reads, and the pullback of
+    // an output-only call leaves the memory its arguments point to as it
+    // finds it: nothing changes that memory, so there is nothing to put back.
+    bool restoresNothing = m_DiffReq.OutputOnlyCalls.count(InBody) &&
+                           m_DiffReq.isUnreadCall(InBody);
 
     // A custom reverse_forw may take a trailing clad::pullback_state<S>&
     // out-param to hand per-call state to its pullback (like restore_tracker,
@@ -2793,6 +2823,11 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     // A callee allocating into a record argument must shape its adjoint too.
     bool needsForwPass = utils::returnsAdjoint(returnType) ||
                          utils::allocatesIntoRecordParam(FD);
+    // Nothing reads the result of a call made for what it writes, such as a
+    // memcpy, so nothing needs the adjoint a reverse_forw would return with
+    // it either.
+    bool resultUnused =
+        !dfdx() && utils::hasUnusedReturnValue(m_Context, InBody);
     bool hasStoredParams = false;
     // If the function has a single arg and does not return a reference or
     // take arg by reference, we can request a derivative w.r.t. to this arg
@@ -3010,7 +3045,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
       // method is.
       const auto* addrOf = dyn_cast<UnaryOperator>(finalArg->IgnoreImpCasts());
       QualType pointee = PVD->getType()->getPointeeType();
-      if (!nonDiff && !usingRestoreTracker &&
+      if (!nonDiff && !usingRestoreTracker && !restoresNothing &&
           m_DiffReq.Mode != DiffMode::reverse_mode_forward_pass &&
           !pointee.isNull() && !pointee.isConstQualified() && addrOf &&
           addrOf->getOpcode() == UO_AddrOf &&
@@ -3383,7 +3418,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     // those ranges replaces the tracker: one copy per buffer instead of an
     // address and a scan per element. Only where the tracker's records are the
     // sole reason to route through the reverse_forw, since the primal is then
-    // equivalent.
+    // equivalent. A reverse_forw records the ranges in its own tracker.
     struct RecordedRange {
       Expr* Buffer;  // the argument whose range is recorded
       Expr* Bound;   // how many elements, evaluated at this call site
@@ -3394,9 +3429,16 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     // The pullback of such a call does not re-execute the callee, so these
     // range records are the only restore.
     bool nonReplaying = m_DiffReq.NonReplayingCalls.count(CE) != 0;
-    if ((usingRestoreTracker || nonReplaying) && !m_RestoreTracker &&
-        hasStoredParams && !needsForwPass && pullbackStateType.isNull() &&
-        !isMethodOperatorCall && !callerRestoresWrites) {
+    // The tracker is taken for stored arguments, or for the adjoint a
+    // reverse_forw returns; where nothing reads that, its records are all it
+    // gives.
+    bool onlyForRecords = !utils::allocatesIntoRecordParam(FD) &&
+                          (!utils::returnsAdjoint(returnType) || resultUnused);
+    if ((usingRestoreTracker || (nonReplaying && !m_RestoreTracker)) &&
+        !recordsAreDead && !restoresNothing &&
+        (hasStoredParams || needsForwPass) && onlyForRecords &&
+        pullbackStateType.isNull() && !isMethodOperatorCall &&
+        !callerRestoresWrites) {
       llvm::ArrayRef<WrittenExtent> extents =
           pullbackRequest.getWrittenExtents();
       // Empty where the loop analysis did not run, and there is then nothing
@@ -3435,13 +3477,22 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
             // in between would leave the record and its replays disagreeing
             // about how many elements there are. Read it once instead; inside
             // a loop that tapes it, so each iteration replays its own extent.
-            // A constant needs none of this.
-            if (auto val = arg->getIntegerConstantExpr(m_Context))
+            // A constant needs none of this. A bound counted in bytes is
+            // divided into elements.
+            uint64_t div = W.BoundDivisor;
+            if (auto val = arg->getIntegerConstantExpr(m_Context)) {
               bound = ConstantFolder::synthesizeLiteral(
-                  m_Context.UnsignedLongTy, m_Context, val->getZExtValue());
-            else
-              bound = GlobalStoreAndRef(Clone(arg), m_Context.UnsignedLongTy,
+                  m_Context.UnsignedLongTy, m_Context,
+                  val->getZExtValue() / div);
+            } else {
+              Expr* count = Clone(arg);
+              if (div != 1)
+                count = BuildOp(BO_Div, BuildParens(count),
+                                ConstantFolder::synthesizeLiteral(
+                                    m_Context.UnsignedLongTy, m_Context, div));
+              bound = GlobalStoreAndRef(count, m_Context.UnsignedLongTy,
                                         "_recn", /*force=*/true);
+            }
           } else if (!W.BoundIsParam)
             bound = ConstantFolder::synthesizeLiteral(m_Context.UnsignedLongTy,
                                                       m_Context, W.BoundConst);
@@ -3483,7 +3534,15 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     // ValueAndAdjoint is unused: those bodies only replay the primal.
     // Recording the ranges replaces what the reverse_forw was carrying, so the
     // primal is enough here too.
-    if (useRangeRecords) {
+    if (useRangeRecords && m_RestoreTracker) {
+      for (const RecordedRange& R : recordedRanges) {
+        llvm::SmallVector<Expr*, 2> args{CloneNode(R.Buffer),
+                                         CloneNode(R.Bound)};
+        addToCurrentBlock(BuildCallExprToMemFn(CloneNode(m_RestoreTracker),
+                                               "store_range", args),
+                          direction::forward);
+      }
+    } else if (useRangeRecords) {
       llvm::SmallVector<Stmt*, 4> peeksBefore;
       llvm::SmallVector<Stmt*, 8> peeksAfter;
       for (const RecordedRange& R : recordedRanges) {
@@ -3532,7 +3591,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
                    PostCallStmts.end());
     }
 
-    if (!useRangeRecords && calleeFnForwPassFD &&
+    if (!useRangeRecords && !restoresNothing && calleeFnForwPassFD &&
         (!hasDynamicNonDiffParams || !needsForwPass) &&
         (((hasStoredParams || writesThroughValueArg) && !recordsAreDead &&
           !callerRestoresWrites) ||
@@ -3543,8 +3602,22 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
       if (const auto* CD = dyn_cast<CXXConversionDecl>(FD))
         CallArgs.push_back(
             utils::GetCladTagExpr(m_Sema, CD->getConversionType()));
+      std::size_t FirstAdjointArg = CallArgs.size();
       CallArgs.insert(CallArgs.end(), revForwAdjointArgs.begin(),
                       revForwAdjointArgs.end());
+      // FIXME: A reverse_forw takes as writable the adjoint of the object or
+      // parameter it returns a reference into, but the reverse_forw calling it
+      // may hold that adjoint as const: it copies the constness of its own
+      // parameter. An adjoint is clad's writable storage, so cast the const
+      // away until reverse_forw signatures agree on it.
+      for (std::size_t I = FirstAdjointArg,
+                       E = std::min<std::size_t>(
+                           FirstAdjointArg + revForwAdjointArgs.size(),
+                           calleeFnForwPassFD->getNumParams());
+           I < E; ++I)
+        CallArgs[I] = castAwayAdjointConst(
+            m_Sema, CallArgs[I],
+            calleeFnForwPassFD->getParamDecl(I)->getType());
       // Pass the same _state carrier the pullback receives, so the reverse_forw
       // fills it in the forward sweep. It precedes any restore_tracker, which
       // remains the trailing argument.
@@ -3656,8 +3729,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
         bool forwReturnsPair =
             forwRetTy->getAsCXXRecordDecl() &&
             forwRetTy->getAsCXXRecordDecl()->getName() == "ValueAndAdjoint";
-        if (!needsForwPass || !forwReturnsPair ||
-            (!dfdx() && utils::hasUnusedReturnValue(m_Context, CE))) {
+        if (!needsForwPass || !forwReturnsPair || resultUnused) {
           // The result is returned by value and its adjoint arrives through
           // dfdx(); like the plain call below, hand back a zero to start a
           // declaration's adjoint from, rather than leaving it uninitialized.
@@ -4001,7 +4073,6 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     auto opCode = BinOp->getOpcode();
     StmtDiff Ldiff{};
     StmtDiff Rdiff{};
-    StmtDiff Lstored{};
     Expr* valueForRevPass = nullptr;
     auto* L = BinOp->getLHS();
     auto* R = BinOp->getRHS();
@@ -4255,8 +4326,10 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
       }
 
       // Store the value of the LHS of the assignment in the forward pass
-      // and restore it in the reverse pass.
-      if (m_DiffReq.shouldBeRecorded(L) && !isReallocAssignment) {
+      // and restore it in the reverse pass. A store the forward sweep leaves
+      // out changes nothing to restore.
+      if (m_DiffReq.shouldBeRecorded(L) && !isReallocAssignment &&
+          !m_DiffReq.isUnreadCall(BinOp)) {
         // In a loop a call-shaped LHS (`v[i]` through a user-defined
         // operator[] or at()) is restored by re-evaluating the lvalue rather
         // than through the call's cached result pointer, whose per-iteration
@@ -4862,7 +4935,17 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     // Keep the if-condition used as a reverse-sweep gate so statements after
     // `if (c) return;` can skip their reverse on the iteration that returned.
     Stmt* revSweep = isa<IfStmt>(S) ? SDiff.getRevSweepStmt() : nullptr;
-    return StmtDiff(SDiff.getStmt(), ReverseResult, revSweep);
+    // A call whose results nothing reads need not run: its reverse puts back
+    // what it changed. A dead store is left out only as the plain assignment:
+    // anything else records a value its reverse sweep reads back.
+    Stmt* Forward = SDiff.getStmt();
+    if (m_DiffReq.isUnreadCall(S)) {
+      const auto* Assign = dyn_cast_or_null<BinaryOperator>(Forward);
+      if (!isa<BinaryOperator>(S) ||
+          (Assign && Assign->getOpcode() == BO_Assign))
+        Forward = nullptr;
+    }
+    return StmtDiff(Forward, ReverseResult, revSweep);
   }
 
   std::pair<StmtDiff, StmtDiff>
@@ -4893,15 +4976,6 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     std::reverse(RCS->body_begin(), RCS->body_end());
     Stmt* ReverseResult = utils::unwrapIfSingleStmt(RCS);
     return {StmtDiff(ForwardResult, ReverseResult), EDiff};
-  }
-
-  /// Whether \p S names \p VD.
-  static bool names(const Stmt* S, const VarDecl* VD) {
-    if (const auto* DRE = dyn_cast<DeclRefExpr>(S))
-      return DRE->getDecl() == VD;
-    return llvm::any_of(S->children(), [VD](const Stmt* Child) {
-      return Child && names(Child, VD);
-    });
   }
 
   StmtDiff ReverseModeVisitor::VisitDeclStmt(const DeclStmt* DS) {
@@ -4978,8 +5052,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
               init = getZeroInit(VD->getType());
             Expr* assignment = nullptr;
             if (isa<ArrayType>(VD->getType()))
-              assignment =
-                  BuildArrayAssignment(declRef, init, direction::forward);
+              assignment = BuildArrayAssignment(declRef, init);
             else
               assignment = BuildOp(BO_Assign, declRef, init);
             if (isInsideLoop() && VD != m_UnsavedLoopIndex) {
@@ -5010,7 +5083,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
         decls.push_back(VDDiff.getDecl());
         VarDecl* VDDx = VDDiff.getDecl_dx();
         if (VDDx && VDDx->getInit() &&
-            names(VDDx->getInit(), VDDiff.getDecl())) {
+            utils::namesVar(VDDx->getInit(), VDDiff.getDecl())) {
           // Its adjoint starts from the value, so it comes after it.
           declsFromValue.push_back(VDDx);
         } else if (VDDiff.getDecl_dx()) {
@@ -5058,12 +5131,8 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
         // Keep it, so the derivative read back as source finds the same
         // names. At the top, like an alias: what uses it moves there too.
         AddToGlobalBlock(BuildDeclStmt(BuildUsing(D)));
-      } else if (auto* SAD = dyn_cast<StaticAssertDecl>(D)) {
-        DeclDiff<StaticAssertDecl> SADDiff = DifferentiateStaticAssertDecl(SAD);
-        if (SADDiff.getDecl())
-          decls.push_back(SADDiff.getDecl());
-        if (SADDiff.getDecl_dx())
-          declsDiff.push_back(SADDiff.getDecl_dx());
+      } else if (isa<StaticAssertDecl>(D)) {
+        // Checked when the primal was compiled, and nothing to differentiate.
       } else {
         diagUnsupported(D);
       }
@@ -5139,21 +5208,6 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
             SetDeclInit(vDecl, getZeroInit(vDecl->getType()),
                         /*DirectInit=*/true);
           }
-          // if (const auto* CE =
-          //         dyn_cast<CXXConstructExpr>(init->IgnoreImplicit())) {
-          //   copyInit = CE && CE->getNumArgs() == 0;
-          //   if (!copyInit && CE) {
-          //     if (const auto* DRE =
-          //             dyn_cast<DeclRefExpr>(CE->getArg(0)->IgnoreImplicit()))
-          //             {
-          //       llvm::StringRef OrigName =
-          //           cast<VarDecl>(DRE->getDecl())->getName();
-          //       std::string CleanName = "_d_" + OrigName.ltrim('_').str();
-          //       if (cast<VarDecl>(decl)->getNameAsString() == CleanName)
-          //         copyInit = true;
-          //     }
-          //   }
-          // }
         }
         if (const auto* VAT =
                 dyn_cast<VariableArrayType>(cast<VarDecl>(decl)->getType())) {
@@ -5539,8 +5593,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     return Ref;
   }
 
-  Expr* ReverseModeVisitor::BuildArrayAssignment(Expr* output, Expr* input,
-                                                 direction d) {
+  Expr* ReverseModeVisitor::BuildArrayAssignment(Expr* output, Expr* input) {
     // Build `clad::move(_input, _output);`
     llvm::SmallVector<Expr*, 1> moveArgs = {input, output};
     return GetFunctionCall("move", "clad", moveArgs);
@@ -5565,7 +5618,8 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     llvm::SmallVector<LoopScope*, 2> Slots;
     for (LoopScope* L = m_CurrentLoop; L; L = L->m_Enclosing) {
       const LoopFacts* F = L->Facts;
-      if (!F || !F->IndVar || !F->Step || !names(VD->getInit(), F->IndVar) ||
+      if (!F || !F->IndVar || !F->Step ||
+          !utils::namesVar(VD->getInit(), F->IndVar) ||
           m_DiffReq.shouldBeRecorded(F->Step->getSubExpr()))
         continue;
       if (!L->Index)
@@ -5616,7 +5670,7 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     }
 
     if (isa<ArrayType>(Type)) {
-      Expr* moveCall = BuildArrayAssignment(Clone(E), Ref, direction::reverse);
+      Expr* moveCall = BuildArrayAssignment(Clone(E), Ref);
       addToCurrentBlock(moveCall, direction::reverse);
       Restore = Pop;
     } else if (E->isModifiableLvalue(m_Context) == Expr::MLV_Valid &&
@@ -5768,7 +5822,6 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     assert(E && "must be provided");
     if (!utils::UsefulToStore(E)) {
       StmtDiff Ediff = Visit(E);
-      Expr::EvalResult evalRes;
       return DelayedStoreResult{*this, Ediff,
                                 /*Declaration=*/nullptr,
                                 /*isInsideLoop=*/false,
@@ -6889,14 +6942,8 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
         DiffRequest pullbackRequest{};
         pullbackRequest.Function = CD;
 
-        // Mark the indexes of the global args. Necessary if the argument of the
-        // call has a different name than the function's signature parameter.
-        // pullbackRequest.CUDAGlobalArgsIndexes = globalCallArgs;
-
         pullbackRequest.BaseFunctionName = "constructor";
         pullbackRequest.Mode = DiffMode::pullback;
-        // Silence diag outputs in nested derivation process.
-        pullbackRequest.VerboseDiags = false;
         pullbackRequest.EnableTBRAnalysis = m_DiffReq.EnableTBRAnalysis;
         pullbackRequest.EnableVariedAnalysis = m_DiffReq.EnableVariedAnalysis;
         pullbackRequest.EnableLoopAnalysis = m_DiffReq.EnableLoopAnalysis;
@@ -7042,11 +7089,6 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     return {Clone(TTE), getZeroInit(TTE->getType())};
   }
 
-  DeclDiff<StaticAssertDecl> ReverseModeVisitor::DifferentiateStaticAssertDecl(
-      const clang::StaticAssertDecl* SAD) {
-    return DeclDiff<StaticAssertDecl>(nullptr, nullptr);
-  }
-
   static bool needsDThis(const FunctionDecl* FD) {
     if (const auto* MD = dyn_cast<CXXMethodDecl>(FD)) {
       const CXXRecordDecl* RD = MD->getParent();
@@ -7083,7 +7125,8 @@ Expr* ReverseModeVisitor::getStdInitListSizeExpr(const Expr* E) {
     }
 
     bool HasRet = false;
-    QualType dRetTy = FD->getReturnType().getNonReferenceType();
+    QualType dRetTy =
+        utils::GetSignatureReturnType(m_Sema, FD).getNonReferenceType();
     dRetTy = utils::getNonConstType(dRetTy, m_Sema);
     if ((m_DiffReq.Mode == DiffMode::pullback || LE) && !dRetTy->isVoidType() &&
         !dRetTy->isPointerType() &&

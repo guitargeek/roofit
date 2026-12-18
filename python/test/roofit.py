@@ -1,6 +1,14 @@
+import platform
 import unittest
 
 import ROOT
+
+
+def assert_raises_cpp(test, exception, func, *args):
+    # C++ exceptions are not caught reliably on Windows, where they can terminate the process
+    # TODO: re-enable it on Windows once the exception handling is fixed
+    if platform.system() != "Windows":
+        test.assertRaises(exception, func, *args)
 
 
 class TestRooAbsCollection(unittest.TestCase):
@@ -166,6 +174,72 @@ class TestRooAbsCollection(unittest.TestCase):
         for var in varSet:
             var.getVal()
 
+    def test_get_and_set_real_values(self):
+        import numpy as np
+
+        x = ROOT.RooRealVar("x", "x", 1.0, -10, 10)
+        y = ROOT.RooRealVar("y", "y", 2.0, -10, 10)
+
+        for coll in (ROOT.RooArgList(x, y), ROOT.RooArgSet(x, y)):
+            coll.setRealValues([1.0, 2.0])
+            values = coll.getRealValues()
+            self.assertIsInstance(values, np.ndarray)
+            np.testing.assert_array_equal(values, [1.0, 2.0])
+
+            coll.setRealValues(np.array([3.0, 4.0]))
+            self.assertEqual(x.getVal(), 3.0)
+            self.assertEqual(y.getVal(), 4.0)
+
+            # Integers, other float types and non-contiguous arrays are converted
+            for values in ([5, 6], np.array([5, 6], dtype=np.float32), np.array([5.0, 0.0, 6.0])[::2]):
+                coll.setRealValues([3.0, 4.0])
+                coll.setRealValues(values)
+                np.testing.assert_array_equal(coll.getRealValues(), [5.0, 6.0])
+            coll.setRealValues([3.0, 4.0])
+
+            out = np.zeros(2)
+            self.assertIs(coll.getRealValues(out), out)
+            np.testing.assert_array_equal(out, [3.0, 4.0])
+
+            # The output array is never converted, so it has to fit
+            assert_raises_cpp(self, ROOT.std.invalid_argument, coll.getRealValues, np.zeros(3))
+            for out in (np.zeros(2, dtype=np.float32), np.zeros(4)[::2]):
+                with self.assertRaises((TypeError, ValueError)):
+                    coll.getRealValues(out)
+
+            assert_raises_cpp(self, ROOT.std.invalid_argument, coll.setRealValues, [1.0])
+
+            # The values that were already set are restored
+            assert_raises_cpp(self, ROOT.std.invalid_argument, coll.setRealValues, [5.0, 20.0])
+            np.testing.assert_array_equal(coll.getRealValues(), [3.0, 4.0])
+
+    def test_real_values_of_empty_collection(self):
+        empty = ROOT.RooArgList()
+        self.assertEqual(len(empty.getRealValues()), 0)
+        empty.setRealValues([])
+        lower, upper = empty.getRanges()
+        self.assertEqual((len(lower), len(upper)), (0, 0))
+
+        x = ROOT.RooRealVar("x", "x", 1.0, -10, 10)
+        assert_raises_cpp(self, ROOT.std.invalid_argument, empty.setRealValues, [1.0])
+        assert_raises_cpp(self, ROOT.std.invalid_argument, ROOT.RooArgList(x).setRealValues, [])
+
+    def test_get_ranges(self):
+        import numpy as np
+
+        x = ROOT.RooRealVar("x", "x", 1.0, -10, 10)
+        x.setRange("narrow", -1, 1)
+        y = ROOT.RooRealVar("y", "y", 2.0, -np.inf, np.inf)
+
+        lower, upper = ROOT.RooArgList(x, y).getRanges()
+        np.testing.assert_array_equal(lower, [-10.0, -np.inf])
+        np.testing.assert_array_equal(upper, [10.0, np.inf])
+
+        # An element without a range of that name reports its default range
+        lower, upper = ROOT.RooArgList(x, y).getRanges("narrow")
+        np.testing.assert_array_equal(lower, [-1.0, -np.inf])
+        np.testing.assert_array_equal(upper, [1.0, np.inf])
+
 
 class RooAbsPdfFitTo(unittest.TestCase):
     """
@@ -268,6 +342,65 @@ class RooAbsRealPlotOn(unittest.TestCase):
         frame = self.x.frame(ROOT.RooFit.Name("xframe"), ROOT.RooFit.Title("Red Curve"), ROOT.RooFit.Bins(20))
         res1_d1 = self.data.plotOn(frame, ROOT.RooFit.DataError(ROOT.RooAbsData.SumW2))  # noqa: F841
         res2_d1 = self.data.plotOn(frame, DataError=ROOT.RooAbsData.SumW2)  # noqa: F841
+
+
+class RooAbsRealDerivatives(unittest.TestCase):
+    """
+    Test that RooAbsReal::gradient() and RooAbsReal::hessian() take NumPy arrays.
+    """
+
+    def setUp(self):
+        import numpy as np
+
+        self.x = ROOT.RooRealVar("x", "x", -10, 10)
+        self.mu = ROOT.RooRealVar("mu", "mu", 0.5, -10, 10)
+        self.sigma = ROOT.RooRealVar("sigma", "sigma", 0.5, 0.1, 10)
+        self.gauss = ROOT.RooGaussian("gauss", "gauss", self.x, self.mu, self.sigma)
+        self.x_vals = np.array([-1.0, 0.0, 2.0])
+        self.data = ROOT.RooDataSet.from_numpy({"x": self.x_vals}, [self.x])
+        self.nll = self.gauss.createNLL(self.data, EvalBackend="cpu")
+
+    def test_without_generated_code(self):
+        import numpy as np
+
+        # The calls have to reach the C++ functions, which throw
+        for func in (self.mu, self.nll):
+            assert_raises_cpp(self, ROOT.std.runtime_error, func.gradient, np.zeros(2))
+            assert_raises_cpp(self, ROOT.std.runtime_error, func.hessian, np.zeros((2, 2)))
+
+    @unittest.skipUnless("clad" in ROOT.gROOT.GetConfigFeatures().split(), "ROOT was built without Clad")
+    def test_numpy_output(self):
+        import numpy as np
+
+        nll = self.nll
+        ROOT.RooFit.Experimental.generateGradient(nll)
+        ROOT.RooFit.Experimental.generateHessian(nll)
+
+        params = ROOT.RooArgSet()
+        nll.getParameters(ROOT.nullptr, params, False)
+        idx = [params.index(p) for p in (self.mu, self.sigma)]
+
+        # Derivatives of sum((x - mu)^2) / (2 sigma^2) + n log(sigma). The range
+        # of x is wide enough to not affect the normalization.
+        n = len(self.x_vals)
+        s1 = np.sum(self.x_vals - self.mu.getVal())
+        s2 = np.sum((self.x_vals - self.mu.getVal()) ** 2)
+        sig = self.sigma.getVal()
+
+        gradient = np.zeros(2)
+        nll.gradient(gradient)
+        np.testing.assert_allclose(gradient[idx], [-s1 / sig**2, n / sig - s2 / sig**3], rtol=1e-9)
+
+        hessian = np.zeros((2, 2))
+        nll.hessian(hessian)
+        np.testing.assert_allclose(
+            hessian[np.ix_(idx, idx)],
+            [[n / sig**2, 2 * s1 / sig**3], [2 * s1 / sig**3, 3 * s2 / sig**4 - n / sig**2]],
+            rtol=1e-9,
+        )
+
+        assert_raises_cpp(self, ROOT.std.invalid_argument, nll.gradient, np.zeros(3))
+        assert_raises_cpp(self, ROOT.std.invalid_argument, nll.hessian, np.zeros(2))
 
 
 class TestRooArgList(unittest.TestCase):

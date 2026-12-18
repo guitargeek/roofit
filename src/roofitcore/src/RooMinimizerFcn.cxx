@@ -31,14 +31,11 @@
 #include "RooMinimizer.h"
 #include "RooMinuit2Helpers.h"
 #include "RooMsgService.h"
-#include "RooNaNPacker.h"
 #include "RooCategory.h"
 #include "RooRealVar.h"
 
 #include "Math/Functor.h"
-#include "TMatrixDSym.h"
 
-#include <fstream>
 #include <iomanip>
 #include <unordered_map>
 #include <vector>
@@ -210,7 +207,7 @@ void RooMinimizerFcn::evaluateGradient(const double *x, double *out) const
       SetPdfParamVal(index, x[index]);
    }
 
-   _funct->gradient(_gradientOutput.data());
+   _funct->gradient(_gradientOutput);
 
    std::size_t iAll = 0;
    std::size_t iFloating = 0;
@@ -283,7 +280,7 @@ bool RooMinimizerFcn::evaluateHessian(std::span<const double> x, double *out) co
       SetPdfParamVal(index, x[index]);
    }
 
-   _funct->hessian(_hessianOutput.data());
+   _funct->hessian(_hessianOutput);
 
    std::size_t m = _allParamsInit.size();
    std::size_t n = getNDim();

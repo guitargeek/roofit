@@ -98,6 +98,11 @@ if(NOT ROOT_dataframe_FOUND)
                      roofit/rf408_RDataFrameToRooFit.py)
 endif()
 
+if(NOT clad)
+  # Uses gradients and Hessians from automatic differentiation with Clad
+  set(clad_veto roofit/rf621_scipy_minimization.py)
+endif()
+
 #---Tutorials that cannot work in this standalone build--------------
 #
 # The libraries built here have no C++ modules: ROOT's runtime_cxxmodules makes
@@ -153,6 +158,7 @@ set(all_veto ${extra_veto}
              ${xml_veto}
              ${mathmore_veto}
              ${dataframe_veto}
+             ${clad_veto}
              ${standalone_veto}
              )
 
@@ -301,9 +307,12 @@ if(pyroot AND Python3_Interpreter_FOUND)
       roofit/rf102_dataimport.py
       roofit/rf401_importttreethx.py
       roofit/rf409_NumPyPandasToRooFit.py
-      roofit/rf617_simulation_based_inference_multidimensional.py)
+      roofit/rf617_simulation_based_inference_multidimensional.py
+      roofit/rf621_scipy_minimization.py)
   roofit_veto_tutorials_without_module(pandas
       roofit/rf409_NumPyPandasToRooFit.py)
+  roofit_veto_tutorials_without_module(scipy
+      roofit/rf621_scipy_minimization.py)
   roofit_veto_tutorials_without_module(sklearn
       roofit/rf617_simulation_based_inference_multidimensional.py)
 

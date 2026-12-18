@@ -84,18 +84,20 @@
           # pkgs.python3, which is what nixpkgs builds ROOT's PyROOT against.
           #
           # numpy is needed by the pythonization tests (RooDataSet.to_numpy()
-          # and friends), pandas by RooAbsData.to_pandas().
+          # and friends), pandas by RooAbsData.to_pandas(), and scipy by the
+          # rf621_scipy_minimization tutorial.
           pythonEnv = pkgs.python3.withPackages (ps: [
             ps.numpy
             ps.pandas
+            ps.scipy
           ]);
 
           # The builtin clad is a plugin for a specific Clang, and RooFit runs
           # it through that Clang at runtime (see src/clad/CMakeLists.txt). It
-          # is independent of the LLVM inside ROOT: the two never meet. LLVM 22
+          # is independent of the LLVM inside ROOT: the two never meet. LLVM 23
           # is the newest release that clad supports, see LLVM_MAX_SUPPORTED in
           # clad/CMakeLists.txt.
-          llvmPackages = pkgs.llvmPackages_22;
+          llvmPackages = pkgs.llvmPackages_23;
 
           # The wrapped clang knows where the C and C++ standard libraries
           # live; the unwrapped one in llvmPackages.clang-unwrapped does not.
@@ -139,6 +141,14 @@
             substitute ${llvmPackages.llvm.dev}/lib/cmake/llvm/LLVMConfig.cmake $out/LLVMConfig.cmake \
               --replace-fail "${llvmPackages.llvm}/bin" "${llvmTools}/bin"
           '';
+
+          # LLVM runs the lit it is given through the Python interpreter of the
+          # project, if the project has looked one up, which RooFit does. So
+          # this has to be the Python script itself: bin/lit is the shell
+          # wrapper that nixpkgs puts around it, which Python cannot run. The
+          # script needs no wrapper, it adds the lit modules to its search path
+          # itself, and it also runs on its own, for a standalone clad build.
+          litScript = "${pkgs.lit}/bin/.lit-wrapped";
         in
         mkShell {
           # tools
@@ -159,7 +169,6 @@
             gsl
             gtest
             libxml2
-            nlohmann_json
           ];
           shellHook = ''
             # Suggested arguments for the CMake configuration step, to be used
@@ -183,7 +192,7 @@
                -Dmathmore=ON \
                -DLLVM_DIR=${llvmCMakeDir} \
                -DClang_DIR=${llvmPackages.clang-unwrapped.dev}/lib/cmake/clang \
-               -DLLVM_EXTERNAL_LIT=${pkgs.lit}/bin/lit \
+               -DLLVM_EXTERNAL_LIT=${litScript} \
                .."
 
             # The paths to your local RooFit build are not set here: source

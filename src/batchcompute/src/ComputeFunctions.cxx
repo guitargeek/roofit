@@ -90,7 +90,7 @@ __rooglobal__ void computeBMixDecay(Batches &batches)
 
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
       batches.output[i] =
-         coef0[i] * (1.0 - tagFlav[i] * delMistag[0]) + coef1[i] * (mixState[i] * (1.0 - 2.0 * mistag[0]));
+         coef0[i] * (1.0 - tagFlav[i] * delMistag[i]) + coef1[i] * (mixState[i] * (1.0 - 2.0 * mistag[i]));
    }
 }
 
@@ -102,66 +102,53 @@ __rooglobal__ void computeBernstein(Batches &batches)
    const double xmax = batches.extra[nCoef + 1];
    Batch xData = batches.args[0];
 
+   // No coefficients: return NaN like RooFit::Detail::MathFuncs::bernstein().
+   if (degree < 0) {
+      for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
+         batches.output[i] = std::numeric_limits<double>::quiet_NaN();
+      return;
+   }
+
    // The binomial coefficients are applied on the fly in the evaluation loops
    // below. Note for the CUDA case: the coefficients must not be applied to
    // batches.extra in-place, because the extra arguments live in global device
    // memory that is shared by all threads.
 
+   // Same division-free scheme that RooFit::Detail::MathFuncs::bernstein() uses
+   // for degree > 2, so that there is no 1/(1-x) that is infinite at x == xmax.
    if (STEP == 1) {
       double X[bufferSize];
-      double _1_X[bufferSize];
       double powX[bufferSize];
-      double pow_1_X[bufferSize];
       for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-         powX[i] = pow_1_X[i] = 1.0;
          X[i] = (xData[i] - xmin) / (xmax - xmin);
-         _1_X[i] = 1 - X[i];
-         batches.output[i] = 0.0;
+         powX[i] = X[i];
+         batches.output[i] = batches.extra[0] * (1 - X[i]);
       }
-
-      // raising 1-x to the power of degree
-      for (int k = 2; k <= degree; k += 2) {
-         for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
-            pow_1_X[i] *= _1_X[i] * _1_X[i];
-      }
-
-      if (degree % 2 == 1) {
-         for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
-            pow_1_X[i] *= _1_X[i];
-      }
-
-      // inverting 1-x ---> 1/(1-x)
-      for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
-         _1_X[i] = 1 / _1_X[i];
 
       double binomial = 1.0;
-      for (int k = 0; k < nCoef; k++) {
+      for (int k = 1; k < degree; k++) {
+         binomial = (binomial * (degree - k + 1)) / k;
          const double coef = batches.extra[k] * binomial;
-         binomial = (binomial * (degree - k)) / (k + 1);
          for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-            batches.output[i] += coef * powX[i] * pow_1_X[i];
-
-            // calculating next power for x and 1-x
+            batches.output[i] = (batches.output[i] + coef * powX[i]) * (1 - X[i]);
             powX[i] *= X[i];
-            pow_1_X[i] *= _1_X[i];
          }
       }
+
+      for (size_t i = BEGIN; i < batches.nEvents; i += STEP)
+         batches.output[i] += batches.extra[degree] * powX[i];
    } else {
       for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-         batches.output[i] = 0.0;
          const double X = (xData[i] - xmin) / (xmax - xmin);
-         double powX = 1.0;
-         double pow_1_X = 1.0;
-         for (int k = 1; k <= degree; k++)
-            pow_1_X *= 1 - X;
-         const double _1_X = 1 / (1 - X);
+         double powX = X;
+         double result = batches.extra[0] * (1 - X);
          double binomial = 1.0;
-         for (int k = 0; k < nCoef; k++) {
-            batches.output[i] += batches.extra[k] * binomial * powX * pow_1_X;
-            binomial = (binomial * (degree - k)) / (k + 1);
+         for (int k = 1; k < degree; k++) {
+            binomial = (binomial * (degree - k + 1)) / k;
+            result = (result + batches.extra[k] * binomial * powX) * (1 - X);
             powX *= X;
-            pow_1_X *= _1_X;
          }
+         batches.output[i] = result + batches.extra[degree] * powX;
       }
    }
 }
@@ -321,7 +308,7 @@ __rooglobal__ void computeChiSquare(Batches &batches)
    constexpr double ln2 = 0.693147180559945309417232121458;
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
       double arg = (ndof - 2) * fast_log(X[i]) - X[i] - ndof * ln2;
-      batches.output[i] *= fast_exp(0.5 * arg);
+      batches.output[i] = X[i] <= 0 ? 0.0 : batches.output[i] * fast_exp(0.5 * arg);
    }
 }
 
@@ -343,7 +330,7 @@ __rooglobal__ void computeDstD0BG(Batches &batches)
       const double ratio = DM[i] / DM0[i];
       const double arg1 = (DM0[i] - DM[i]) / C[i];
       const double arg2 = A[i] * fast_log(ratio);
-      batches.output[i] = (1 - fast_exp(arg1)) * fast_exp(arg2) + B[i] * (ratio - 1);
+      batches.output[i] = DM[i] - DM0[i] <= 0 ? 0.0 : (1 - fast_exp(arg1)) * fast_exp(arg2) + B[i] * (ratio - 1);
    }
 
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
@@ -397,6 +384,9 @@ __rooglobal__ void computeGamma(Batches &batches)
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
       if (X[i] == M[i]) {
          batches.output[i] = int(G[i] == 1.0) / B[i];
+      } else if (X[i] < M[i]) {
+         // Outside of the support, the pdf is zero like in RooGamma::evaluate().
+         batches.output[i] = 0.0;
       } else if (G._isVector) {
          batches.output[i] = -std::lgamma(G[i]);
       } else {
@@ -405,7 +395,7 @@ __rooglobal__ void computeGamma(Batches &batches)
    }
 
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
-      if (X[i] != M[i]) {
+      if (!(X[i] <= M[i])) {
          const double invBeta = 1 / B[i];
          double arg = (X[i] - M[i]) * invBeta;
          batches.output[i] -= arg;
@@ -617,6 +607,10 @@ __rooglobal__ void computeLognormal(Batches &batches)
    Batch K = batches.args[2];
    constexpr double rootOf2pi = 2.506628274631000502415765284811;
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
+      if (X[i] <= 0.0) {
+         batches.output[i] = 0.0;
+         continue;
+      }
       double lnxOverM0 = fast_log(X[i] / M0[i]);
       double lnk = fast_log(K[i]);
       if (lnk < 0)
@@ -634,6 +628,10 @@ __rooglobal__ void computeLognormalStandard(Batches &batches)
    Batch K = batches.args[2];
    constexpr double rootOf2pi = 2.506628274631000502415765284811;
    for (size_t i = BEGIN; i < batches.nEvents; i += STEP) {
+      if (X[i] <= 0.0) {
+         batches.output[i] = 0.0;
+         continue;
+      }
       double lnxOverM0 = fast_log(X[i]) - M0[i];
       double lnk = K[i];
       if (lnk < 0)
@@ -796,6 +794,12 @@ __rooglobal__ void computeNovosibirsk(Batches &batches)
       batches.output[i] = ln / asinh;
       batches.output[i] *= -0.125 * xi * xi * batches.output[i];
       batches.output[i] -= 2.0 / xi / xi * asinh * asinh;
+
+      // Special cases of RooNovosibirsk::evaluate(): Gaussian for vanishing
+      // tail, and zero for a non-positive logarithm argument (fast_exp(-inf) = 0).
+      const double dx = (X[i] - P[i]) / W[i];
+      batches.output[i] = argln2 < 1.e-7 ? -INFINITY : batches.output[i];
+      batches.output[i] = std::abs(T[i]) < 1.e-7 ? -0.5 * dx * dx : batches.output[i];
    }
 
    // faster if you exponentiate in a separate loop (dark magic!)
@@ -827,8 +831,9 @@ __rooglobal__ void computePoisson(Batches &batches)
          batches.output[i] = 1 / fast_exp(mean[i]);
       }
 
-      if (protectNegative && mean[i] < 0)
-         batches.output[i] = 1.E-3;
+      // A negative mean gives NaN like MathFuncs::poisson(), unless it is protected.
+      if (mean[i] < 0)
+         batches.output[i] = protectNegative ? 1.E-3 : std::numeric_limits<double>::quiet_NaN();
    }
 }
 
